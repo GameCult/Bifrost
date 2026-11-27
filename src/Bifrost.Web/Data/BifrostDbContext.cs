@@ -19,7 +19,7 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
 
     public DbSet<TierSnapshot> TierSnapshots => Set<TierSnapshot>();
 
-    public DbSet<MembershipInvitation> MembershipInvitations => Set<MembershipInvitation>();
+    public DbSet<ChatInvite> ChatInvites => Set<ChatInvite>();
 
     public DbSet<Project> Projects => Set<Project>();
 
@@ -152,18 +152,21 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
                 .HasForeignKey(x => x.MembershipId);
         });
 
-        modelBuilder.Entity<MembershipInvitation>(entity =>
+        modelBuilder.Entity<ChatInvite>(entity =>
         {
-            entity.HasIndex(x => x.NormalizedGitHubLogin).IsUnique();
-            entity.Property(x => x.GitHubLogin).HasMaxLength(120);
-            entity.Property(x => x.NormalizedGitHubLogin).HasMaxLength(120);
-            entity.HasOne(x => x.IssuedByUserAccount)
+            entity.HasIndex(x => x.TokenHash).IsUnique();
+            entity.Property(x => x.TokenHash).HasMaxLength(64);
+            entity.Property(x => x.Note).HasMaxLength(500);
+            // The single-use fact: a redemption saves `WHERE RedeemedAtUtc IS NULL`, so of two racing accounts one save loses.
+            entity.Property(x => x.RedeemedAtUtc).IsConcurrencyToken();
+            entity.Property(x => x.RevokedAtUtc).IsConcurrencyToken();
+            entity.HasOne<UserAccount>()
                 .WithMany()
                 .HasForeignKey(x => x.IssuedByUserAccountId)
                 .OnDelete(DeleteBehavior.SetNull);
-            entity.HasOne(x => x.AcceptedByUserAccount)
+            entity.HasOne<UserAccount>()
                 .WithMany()
-                .HasForeignKey(x => x.AcceptedByUserAccountId)
+                .HasForeignKey(x => x.RedeemedByUserAccountId)
                 .OnDelete(DeleteBehavior.SetNull);
         });
 

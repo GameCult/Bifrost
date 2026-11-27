@@ -1,11 +1,14 @@
 using System.ComponentModel.DataAnnotations;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
+using Bifrost.Web.Configuration;
+using Bifrost.Web.Features.Invites;
 using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Shared;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace Bifrost.Web.Pages.App.Members;
 
@@ -14,10 +17,12 @@ public sealed class IndexModel(
     ICurrentBifrostActorAccessor actorAccessor,
     AuditTrailService auditTrailService,
     MembershipSuspensionService suspension,
+    ChatInviteService chatInvites,
+    IOptions<BifrostHostOptions> hostOptions,
     TimeProvider timeProvider) : PageModel
 {
     [BindProperty]
-    public InviteMemberInput Input { get; set; } = new();
+    public MintInviteInput Input { get; set; } = new();
 
     [BindProperty]
     public UpdateProfileInput Profile { get; set; } = new();
@@ -47,7 +52,10 @@ public sealed class IndexModel(
 
     public IReadOnlyList<MemberDirectoryItem> Users { get; private set; } = [];
 
-    public IReadOnlyList<MembershipInvitation> Invitations { get; private set; } = [];
+    public IReadOnlyList<ChatInvite> Invitations { get; private set; } = [];
+
+    /// <summary>The link just minted, present only on the response to the mint.</summary>
+    public string? MintedLink { get; private set; }
 
     public async Task OnGetAsync(CancellationToken cancellationToken)
     {
@@ -68,47 +76,22 @@ public sealed class IndexModel(
             return Page();
         }
 
-        var normalizedLogin = Input.GitHubLogin.Trim().ToUpperInvariant();
-        var invitation = await dbContext.MembershipInvitations
-            .SingleOrDefaultAsync(x => x.NormalizedGitHubLogin == normalizedLogin, cancellationToken);
+        var (_, token) = await chatInvites.MintAsync(Actor.UserAccount.Id, Input.Note, cancellationToken);
+        // The link is shown once, on this response: no redirect, no TempData, nothing stored that could show it again.
+        MintedLink = hostOptions.Value.PublicBaseUrl.TrimEnd('/') + ChatInviteService.PathFor(token);
+        await LoadAsync(cancellationToken);
+        return Page();
+    }
 
-        if (invitation is null)
+    public async Task<IActionResult> OnPostRevokeInviteAsync(Guid inviteId, CancellationToken cancellationToken)
+    {
+        Actor = await actorAccessor.GetAsync(cancellationToken);
+        if (!Actor.CanManageMembership || Actor.UserAccount is null)
         {
-            invitation = new MembershipInvitation
-            {
-                GitHubLogin = Input.GitHubLogin.Trim(),
-                NormalizedGitHubLogin = normalizedLogin,
-                IssuedByUserAccountId = Actor.UserAccount.Id,
-                IssuedAtUtc = timeProvider.GetUtcNow(),
-                Notes = Input.Notes.Trim()
-            };
-
-            dbContext.MembershipInvitations.Add(invitation);
-        }
-        else
-        {
-            invitation.RevokedAtUtc = null;
-            invitation.Notes = Input.Notes.Trim();
+            return Forbid();
         }
 
-        var existingUser = await dbContext.UserAccounts
-            .Include(x => x.Membership)
-            .SingleOrDefaultAsync(x => x.NormalizedGitHubLogin == normalizedLogin, cancellationToken);
-
-        if (existingUser?.Membership is not null && existingUser.Membership.Status == MembershipStatus.Authenticated)
-        {
-            existingUser.Membership.Status = MembershipStatus.PendingApproval;
-        }
-
-        await dbContext.SaveChangesAsync(cancellationToken);
-        await auditTrailService.RecordAsync(
-            Actor.UserAccount.Id,
-            nameof(MembershipInvitation),
-            invitation.Id,
-            "membership.invited",
-            $"Issued invite for {invitation.GitHubLogin}.",
-            cancellationToken);
-
+        await chatInvites.RevokeAsync(inviteId, Actor.UserAccount.Id, cancellationToken);
         return RedirectToPage();
     }
 
@@ -415,11 +398,7 @@ public sealed class IndexModel(
                 contributorTier?.Weight ?? 0m);
         }).ToList();
 
-        Invitations = await dbContext.MembershipInvitations
-            .AsNoTracking()
-            .Where(x => x.RevokedAtUtc == null)
-            .OrderByDescending(x => x.IssuedAtUtc)
-            .ToListAsync(cancellationToken);
+        Invitations = Actor.CanManageMembership ? await chatInvites.PendingAsync(cancellationToken) : [];
 
         if (Actor.UserAccount is not null)
         {
@@ -449,14 +428,11 @@ public sealed class IndexModel(
         membership.CanModerateMotions = membership.IsPlatformAdmin || roles.Contains(MemberRole.Producer) || roles.Contains(MemberRole.Maintainer);
     }
 
-    public sealed class InviteMemberInput
+    public sealed class MintInviteInput
     {
-        [Required, StringLength(120)]
-        [Display(Name = "GitHub login")]
-        public string GitHubLogin { get; set; } = string.Empty;
-
         [StringLength(500)]
-        public string Notes { get; set; } = string.Empty;
+        [Display(Name = "Who is this for")]
+        public string Note { get; set; } = string.Empty;
     }
 
     public sealed class UpdateProfileInput

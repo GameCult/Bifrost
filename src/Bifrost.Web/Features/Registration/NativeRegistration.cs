@@ -42,7 +42,8 @@ public sealed record RegistrationOutcome(
 public sealed class NativeRegistration(
     BifrostIdentityService identities,
     RegistrationChallengeService challenges,
-    RegistrationRateLimit rateLimit)
+    RegistrationRateLimit rateLimit,
+    Bifrost.Web.Features.Invites.ChatInviteService chatInvites)
 {
     public async Task<RegistrationOutcome> RunAsync(HttpContext http, RegistrationAttempt attempt, CancellationToken cancellationToken)
     {
@@ -113,6 +114,7 @@ public sealed class NativeRegistration(
         {
             var account = await identities.RegisterNativeAsync(attempt.Identity ?? "", attempt.DisplayName, attempt.AcceptedNoticeVersion, cancellationToken);
             await http.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, identities.BuildPrincipal(account));
+            await chatInvites.RedeemCarriedAsync(http, account.Id, cancellationToken);
             return new(account, null, StatusCodes.Status200OK, null, RegistrationField.None, false);
         }
         catch (BifrostIdentityException error)

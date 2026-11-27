@@ -196,6 +196,19 @@ public sealed class DeskCredentialTests : IDisposable
     }
 
     [Fact]
+    public async Task A_desk_token_asks_no_chat_invite()
+    {
+        var (client, identity) = await SignedInAsync();
+        await factory.SetMembershipAsync(identity, MembershipStatus.Authenticated);
+        await factory.SetInvitedAsync(identity, false);
+        var request = NewRequest(DeskClient, DeskRedirect, "desk.read");
+
+        var code = await CodeAsync(client, request);
+
+        Assert.False(string.IsNullOrEmpty(code));
+    }
+
+    [Fact]
     public async Task The_session_cookie_alone_authenticates_nothing_on_the_desk()
     {
         // A signed-in Active member's real session cookie, sent by hand to the desk: it is no credential there.

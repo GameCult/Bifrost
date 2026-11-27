@@ -17,7 +17,7 @@ namespace Bifrost.Web.Features.Oidc;
 
 /// <summary>
 /// The decisions Bifrost owns at the OIDC provider: who the chat user is (sub = UserAccount.Id,
-/// preferred_username = NormalizedBifrostIdentity) and whether they may get a session (membership Active).
+/// preferred_username = NormalizedBifrostIdentity) and whether they may get a session (invited or Active, not suspended).
 /// OpenIddict does the protocol; these endpoints read the cookie session and the same actor facts the /App policy reads.
 /// </summary>
 public static class OidcEndpoints
@@ -27,6 +27,7 @@ public static class OidcEndpoints
     public const string NoIdentityDescription = "The account has no Bifrost identity.";
     public const string ReservedIdentityDescription = "The account's Bifrost identity is reserved.";
     public const string ConsentRequiredDescription = "Agreement to the training notice in force is needed to speak in a recorded room.";
+    public const string NotInvitedDescription = "Chat is by invitation. Open an invite link, then sign in, to chat.";
 
     private const string OpenIddictScheme = OpenIddictServerAspNetCoreDefaults.AuthenticationScheme;
     private const string IdentityAuthenticationType = "Bifrost.Oidc";
@@ -53,7 +54,7 @@ public static class OidcEndpoints
         }
 
         var actor = await actors.GetAsync(http.RequestAborted);
-        // Chat tier: any account that is not suspended may sign in to chat. Membership is neither required nor written;
+        // Chat tier: an invited account or an Active member that is not suspended may sign in to chat (the invite check is below). Membership is neither required nor written;
         // every member or governance surface keeps asking for Active itself (the Active-member policy, IsActiveMember, ActiveMemberIdAsync).
         if (actor.UserAccount is null)
         {
@@ -102,6 +103,13 @@ public static class OidcEndpoints
             _ => [Destinations.AccessToken]
         });
 
+        // Chat is by invitation: a chat token goes only to an invited account or an Active member, and an account that is neither is not
+        // sent on to agree to a notice. Read again at token and userinfo time by ChatRefusalAsync; a desk token asks no invite.
+        if (!IsDeskToken(principal) && !IsInvited(account))
+        {
+            return Deny(Errors.AccessDenied, NotInvitedDescription);
+        }
+
         // The training notice is the chat's: a desk token is not a chat token and needs no receipt (Meta's ruling, 2026-11-11).
         // Last, so a refusal that no agreement can cure (suspended, no identity, reserved) is never answered with an invitation to agree.
         // Not an OIDC error: the member is sent to the consent page with this request's resume path, and the parked request
@@ -117,6 +125,10 @@ public static class OidcEndpoints
     /// <summary>A token whose scopes include a desk scope is a desk token. Only the chat token requires the training-notice receipt.</summary>
     // Only a token whose every scope is a desk scope skips the consent gate: a client that may hold chat scopes too cannot ride a desk scope past the receipt.
     private static bool IsDeskToken(ClaimsPrincipal? principal) => principal is not null && principal.GetScopes() is { Length: > 0 } scopes && scopes.All(DeskEndpoints.IsDeskScope);
+
+    /// <summary>Invited means a redeemed chat invite or an Active membership; derived here at token time, never copied to MAS or Synapse.</summary>
+    private static bool IsInvited(UserAccount account) =>
+        account.ChatInvitedAtUtc is not null || new CurrentBifrostActor(true, account).IsActiveMember;
 
     private static async Task<IResult> ExchangeAsync(HttpContext http, BifrostDbContext db)
     {
@@ -160,7 +172,7 @@ public static class OidcEndpoints
     /// <summary>
     /// The one reading of "this subject may still chat", shared by the token and userinfo endpoints and the logout reconciler:
     /// null when they may, else the description of why not. The account exists, its membership is not Suspended (absent, pending
-    /// or Active all chat), and, for a chat token (not a desk token), it holds a live receipt for the notice version in force. Re-read on every call.
+    /// or Active all chat), and, for a chat token (not a desk token), it is invited (ChatInvitedAtUtc or Active) and holds a live receipt for the notice version in force. Re-read on every call.
     /// </summary>
     internal static async Task<string?> ChatRefusalAsync(BifrostDbContext db, string? subject, CancellationToken cancellationToken, bool deskToken = false)
     {
@@ -183,7 +195,17 @@ public static class OidcEndpoints
             return MergedDescription;
         }
 
-        return deskToken || await ConsentEndpoints.HasLiveReceiptAsync(db, accountId, cancellationToken) ? null : ConsentRequiredDescription;
+        if (deskToken)
+        {
+            return null;
+        }
+
+        if (!IsInvited(account))
+        {
+            return NotInvitedDescription;
+        }
+
+        return await ConsentEndpoints.HasLiveReceiptAsync(db, accountId, cancellationToken) ? null : ConsentRequiredDescription;
     }
 
     /// <summary>The account id of the subject when it is an Active member now, else null. The door to the fork desk (cookie surfaces check IsActiveMember); a chat-tier token does not pass it. Re-read on every call.</summary>

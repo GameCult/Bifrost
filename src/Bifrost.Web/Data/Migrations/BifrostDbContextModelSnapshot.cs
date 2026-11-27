@@ -1033,22 +1033,14 @@ namespace Bifrost.Web.Data.Migrations
                     b.ToTable("Memberships");
                 });
 
-            modelBuilder.Entity("Bifrost.Web.Domain.MembershipInvitation", b =>
+            modelBuilder.Entity("Bifrost.Web.Domain.ChatInvite", b =>
                 {
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
-                    b.Property<DateTimeOffset?>("AcceptedAtUtc")
+                    b.Property<DateTimeOffset>("ExpiresAtUtc")
                         .HasColumnType("timestamp with time zone");
-
-                    b.Property<Guid?>("AcceptedByUserAccountId")
-                        .HasColumnType("uuid");
-
-                    b.Property<string>("GitHubLogin")
-                        .IsRequired()
-                        .HasMaxLength(120)
-                        .HasColumnType("character varying(120)");
 
                     b.Property<DateTimeOffset>("IssuedAtUtc")
                         .HasColumnType("timestamp with time zone");
@@ -1056,28 +1048,37 @@ namespace Bifrost.Web.Data.Migrations
                     b.Property<Guid?>("IssuedByUserAccountId")
                         .HasColumnType("uuid");
 
-                    b.Property<string>("NormalizedGitHubLogin")
+                    b.Property<string>("Note")
                         .IsRequired()
-                        .HasMaxLength(120)
-                        .HasColumnType("character varying(120)");
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
 
-                    b.Property<string>("Notes")
-                        .IsRequired()
-                        .HasColumnType("text");
+                    b.Property<DateTimeOffset?>("RedeemedAtUtc")
+                        .IsConcurrencyToken()
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("RedeemedByUserAccountId")
+                        .HasColumnType("uuid");
 
                     b.Property<DateTimeOffset?>("RevokedAtUtc")
+                        .IsConcurrencyToken()
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
 
                     b.HasKey("Id");
 
-                    b.HasIndex("AcceptedByUserAccountId");
-
                     b.HasIndex("IssuedByUserAccountId");
 
-                    b.HasIndex("NormalizedGitHubLogin")
+                    b.HasIndex("RedeemedByUserAccountId");
+
+                    b.HasIndex("TokenHash")
                         .IsUnique();
 
-                    b.ToTable("MembershipInvitations");
+                    b.ToTable("ChatInvites");
                 });
 
             modelBuilder.Entity("Bifrost.Web.Domain.Motion", b =>
@@ -1557,6 +1558,9 @@ namespace Bifrost.Web.Data.Migrations
                         .IsRequired()
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");
+
+                    b.Property<DateTimeOffset?>("ChatInvitedAtUtc")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
@@ -2513,21 +2517,17 @@ namespace Bifrost.Web.Data.Migrations
                     b.Navigation("UserAccount");
                 });
 
-            modelBuilder.Entity("Bifrost.Web.Domain.MembershipInvitation", b =>
+            modelBuilder.Entity("Bifrost.Web.Domain.ChatInvite", b =>
                 {
-                    b.HasOne("Bifrost.Web.Domain.UserAccount", "AcceptedByUserAccount")
-                        .WithMany()
-                        .HasForeignKey("AcceptedByUserAccountId")
-                        .OnDelete(DeleteBehavior.SetNull);
-
-                    b.HasOne("Bifrost.Web.Domain.UserAccount", "IssuedByUserAccount")
+                    b.HasOne("Bifrost.Web.Domain.UserAccount", null)
                         .WithMany()
                         .HasForeignKey("IssuedByUserAccountId")
                         .OnDelete(DeleteBehavior.SetNull);
 
-                    b.Navigation("AcceptedByUserAccount");
-
-                    b.Navigation("IssuedByUserAccount");
+                    b.HasOne("Bifrost.Web.Domain.UserAccount", null)
+                        .WithMany()
+                        .HasForeignKey("RedeemedByUserAccountId")
+                        .OnDelete(DeleteBehavior.SetNull);
                 });
 
             modelBuilder.Entity("Bifrost.Web.Domain.Motion", b =>

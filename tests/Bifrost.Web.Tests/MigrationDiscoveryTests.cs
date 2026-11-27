@@ -32,6 +32,7 @@ public sealed class MigrationDiscoveryTests
         "20261114120000_AddAccountMerges",
         "20261114130000_AddAccountMergeSaga",
         "20261114140000_AddAccountMergeNoticeAcks",
+        "20261127120000_AddChatInvites",
     ];
 
     // Database.GetMigrations() reads assembly metadata only; no connection is opened.

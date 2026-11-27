@@ -138,6 +138,7 @@ builder.Services.AddOptions<RegistrationOptions>().BindConfiguration(Registratio
 builder.Services.AddSingleton<RegistrationChallengeService>();
 builder.Services.AddSingleton<RegistrationRateLimit>();
 builder.Services.AddScoped<NativeRegistration>();
+builder.Services.AddScoped<Bifrost.Web.Features.Invites.ChatInviteService>();
 builder.Services.AddHostedService<SealedBallotCloser>();
 builder.Services.AddOptions<AccountMergeOptions>().BindConfiguration(AccountMergeOptions.SectionName);
 builder.Services.AddScoped<Bifrost.Web.Features.Membership.AccountMergeLedger>();
@@ -372,6 +373,27 @@ app.MapPost("/github/webhooks", async (
             result.Message,
             statusCode: StatusCodes.Status401Unauthorized)
     };
+}).AllowAnonymous();
+
+// A live invite sets a short cookie and goes to the sign-in chooser; anything else gets one page with no detail. The cookie is spent
+// by ChatInviteService.RedeemCarriedAsync after any sign-in.
+app.MapGet("/invite/{token}", async (string token, HttpContext httpContext, Bifrost.Web.Features.Invites.ChatInviteService invites, CancellationToken cancellationToken) =>
+{
+    httpContext.Response.Headers.CacheControl = "no-store";
+    httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
+    if (!await invites.IsLiveAsync(token, cancellationToken))
+    {
+        return Results.Content(
+            """
+            <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Invite - Bifrost</title></head>
+            <body><main><h1>This link is not valid</h1></main></body></html>
+            """,
+            "text/html; charset=utf-8",
+            statusCode: StatusCodes.Status404NotFound);
+    }
+
+    invites.Carry(httpContext, token);
+    return Results.Redirect("/auth/sign-in?returnUrl=%2F");
 }).AllowAnonymous();
 
 app.MapGet("/auth/sign-in", async (HttpContext httpContext, IOptions<GitHubOAuthOptions> gitHubOptions) =>
@@ -835,6 +857,7 @@ app.MapGet("/auth/heimdall/complete", (HttpContext httpContext) =>
 app.MapPost("/auth/heimdall/complete", async (
     HttpContext httpContext,
     HeimdallAuthService heimdallAuthService,
+    Bifrost.Web.Features.Invites.ChatInviteService chatInvites,
     IOptions<BifrostHostOptions> hostOptions,
     ILogger<HeimdallAuthService> logger,
     CancellationToken cancellationToken) =>
@@ -893,6 +916,11 @@ app.MapPost("/auth/heimdall/complete", async (
             form?["code"].ToString(),
             cancellationToken);
         await httpContext.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, signIn.Principal);
+        if (Guid.TryParse(signIn.Principal.FindFirstValue(ClaimTypes.NameIdentifier), out var signedInAccountId))
+        {
+            await chatInvites.RedeemCarriedAsync(httpContext, signedInAccountId, cancellationToken);
+        }
+
         httpContext.Response.Cookies.Delete(held!.Value.Name, HeimdallAttemptCookie.DeleteOptions());
         return Results.LocalRedirect(signIn.ReturnPath.Value);
     }

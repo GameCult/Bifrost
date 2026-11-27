@@ -40,14 +40,6 @@
         </div>
     }
 
-    @if (Model.Invitation is not null)
-    {
-        <div class="callout success">
-            Invitation tracked for <code>@Model.Invitation.GitHubLogin</code>.
-            Issued @Model.Invitation.IssuedAtUtc.ToString("dd MMM yyyy") UTC.
-        </div>
-    }
-
     <div class="panel-actions">
         @if (Model.Actor.IsActiveMember)
         {
