@@ -1,14 +1,12 @@
 using System.ComponentModel.DataAnnotations;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
-using Bifrost.Web.Configuration;
 using Bifrost.Web.Features.Invites;
 using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Shared;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Options;
 
 namespace Bifrost.Web.Pages.App.Members;
 
@@ -18,7 +16,6 @@ public sealed class IndexModel(
     AuditTrailService auditTrailService,
     MembershipSuspensionService suspension,
     ChatInviteService chatInvites,
-    IOptions<BifrostHostOptions> hostOptions,
     TimeProvider timeProvider) : PageModel
 {
     [BindProperty]
@@ -78,7 +75,7 @@ public sealed class IndexModel(
 
         var (_, token) = await chatInvites.MintAsync(Actor.UserAccount.Id, Input.Note, cancellationToken);
         // The link is shown once, on this response: no redirect, no TempData, nothing stored that could show it again.
-        MintedLink = hostOptions.Value.PublicBaseUrl.TrimEnd('/') + ChatInviteService.PathFor(token);
+        MintedLink = chatInvites.LinkFor(token);
         await LoadAsync(cancellationToken);
         return Page();
     }

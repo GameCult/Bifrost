@@ -1,10 +1,12 @@
 using System.Security.Cryptography;
 using System.Text;
+using Bifrost.Web.Configuration;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
 using Bifrost.Web.Features.Shared;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace Bifrost.Web.Features.Invites;
 
@@ -13,14 +15,15 @@ namespace Bifrost.Web.Features.Invites;
 /// a visitor who opens it carries the token in a short cookie through sign-in, and every sign-in path ends in <see cref="RedeemCarriedAsync"/>,
 /// which spends the invite onto the signed-in account. Only the SHA-256 of the token is stored.
 /// </summary>
-public sealed class ChatInviteService(BifrostDbContext db, AuditTrailService audit, TimeProvider time)
+public sealed class ChatInviteService(BifrostDbContext db, AuditTrailService audit, TimeProvider time, IOptions<BifrostHostOptions> host)
 {
     public const string CookieName = BifrostCookies.HostPrefix + "bifrost_chat_invite";
     public const string EntityType = "ChatInvite";
     public static readonly TimeSpan Lifetime = TimeSpan.FromDays(14);
     public static readonly TimeSpan CookieLifetime = TimeSpan.FromHours(1);
 
-    public static string PathFor(string token) => "/invite/" + token;
+    /// <summary>The link an operator sends: the public base URL plus the invite path.</summary>
+    public string LinkFor(string token) => host.Value.PublicBaseUrl.TrimEnd('/') + "/invite/" + token;
 
     public static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 

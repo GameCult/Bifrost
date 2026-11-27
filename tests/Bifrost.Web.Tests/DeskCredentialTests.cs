@@ -200,7 +200,6 @@ public sealed class DeskCredentialTests : IDisposable
     {
         var (client, identity) = await SignedInAsync();
         await factory.SetMembershipAsync(identity, MembershipStatus.Authenticated);
-        await factory.SetInvitedAsync(identity, false);
         var request = NewRequest(DeskClient, DeskRedirect, "desk.read");
 
         var code = await CodeAsync(client, request);

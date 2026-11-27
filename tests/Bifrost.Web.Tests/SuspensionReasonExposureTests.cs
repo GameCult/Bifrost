@@ -60,7 +60,7 @@ public sealed class SuspensionReasonExposureTests
         {
             viewer.Membership!.IsPlatformAdmin = admin;
             var model = new Bifrost.Web.Pages.App.Members.IndexModel(db, new FixedActor(new CurrentBifrostActor(true, viewer)),
-                sp.GetRequiredService<AuditTrailService>(), sp.GetRequiredService<MembershipSuspensionService>(), TimeProvider.System);
+                sp.GetRequiredService<AuditTrailService>(), sp.GetRequiredService<MembershipSuspensionService>(), sp.GetRequiredService<Bifrost.Web.Features.Invites.ChatInviteService>(), TimeProvider.System);
             await model.OnGetAsync(CancellationToken.None);
             return model.Users;
         }
