@@ -53,7 +53,7 @@ public sealed class MergePostgres : IAsyncLifetime
     public Task InitializeAsync() => Task.CompletedTask;
 
     /// <summary>A fresh database, built by the real migrations, and a world over it.</summary>
-    public async Task<AccountMergeLedgerTests.World> NewWorldAsync()
+    public async Task<AccountMergeLedgerTests.World> NewWorldAsync(params Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor[] interceptors)
     {
         var name = $"bifrost_merge_{Guid.NewGuid():N}";
         await using (var admin = new NpgsqlConnection(Admin))
@@ -64,7 +64,7 @@ public sealed class MergePostgres : IAsyncLifetime
         }
 
         _databases.Add(name);
-        var world = AccountMergeLedgerTests.World.OnPostgres(new NpgsqlConnectionStringBuilder(Admin) { Database = name }.ConnectionString);
+        var world = AccountMergeLedgerTests.World.OnPostgres(new NpgsqlConnectionStringBuilder(Admin) { Database = name }.ConnectionString, interceptors);
         await using var db = world.Db();
         await db.Database.MigrateAsync();
         return world;
@@ -416,7 +416,7 @@ public sealed class AccountMergePostgresTests(MergePostgres postgres) : IClassFi
         await down.GetService<IMigrator>().MigrateAsync("20261113120000_AddPasskeyCredentials");
         Assert.Equal("20261113120000_AddPasskeyCredentials", (await down.Database.GetAppliedMigrationsAsync()).Last());
         await down.GetService<IMigrator>().MigrateAsync(); // and up again, trigger and index and all
-        Assert.Equal("20261114140000_AddAccountMergeNoticeAcks", (await down.Database.GetAppliedMigrationsAsync()).Last());
+        Assert.Equal(down.Database.GetMigrations().Last(), (await down.Database.GetAppliedMigrationsAsync()).Last()); // the newest the assembly knows, whatever it is
     }
 
     // ---- restage and intake journal ----
