@@ -96,7 +96,7 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         using var revoked = await PostAsync(admin, "RevokeInvite", new() { ["inviteId"] = row.Id.ToString() });
         Assert.Equal(HttpStatusCode.Redirect, revoked.StatusCode);
         Assert.NotNull(Assert.Single((await RowsAsync()).Where(x => x.Id == row.Id)).RevokedAtUtc);
-        using var opened = await Client().PostAsync("/invite", new FormUrlEncodedContent(new Dictionary<string, string> { ["token"] = token }));
+        using var opened = await Client().OpenInviteAsync(token);
         Assert.Equal(HttpStatusCode.NotFound, opened.StatusCode);
         Assert.Contains("chat.invite.minted", await AuditActionsAsync());
         Assert.Contains("chat.invite.revoked", await AuditActionsAsync());
@@ -160,7 +160,7 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         var plain = await (await visitor.GetAsync("/auth/sign-in?returnUrl=%2F")).Content.ReadAsStringAsync();
         Assert.Contains("provider=github", plain);
 
-        using var landed = await visitor.PostAsync("/invite", new FormUrlEncodedContent(new Dictionary<string, string> { ["token"] = token }));
+        using var landed = await visitor.OpenInviteAsync(token);
         Assert.Equal(HttpStatusCode.Redirect, landed.StatusCode);
         var carried = await (await visitor.GetAsync(landed.Headers.Location)).Content.ReadAsStringAsync();
         Assert.DoesNotContain("provider=github", carried);
@@ -428,5 +428,101 @@ public sealed class ChatInviteMergeTests
 
         await UndoAsync(world, earlierMergeFirst ? second : first);
         Assert.True(await RefusedAsNotInvitedAsync(world, survivor));
+    }
+}
+
+public static class InviteRequests
+{
+    /// <summary>What the landing page's form does: a same-origin POST of the token.</summary>
+    public static Task<HttpResponseMessage> OpenInviteAsync(this HttpClient client, string token, string? origin = "https://localhost", string? fetchSite = null, int padding = 0)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, "/invite")
+        {
+            Content = new StringContent("token=" + token + new string('a', padding), System.Text.Encoding.UTF8, "application/x-www-form-urlencoded")
+        };
+        if (origin is not null)
+        {
+            request.Headers.Add("Origin", origin);
+        }
+
+        if (fetchSite is not null)
+        {
+            request.Headers.Add("Sec-Fetch-Site", fetchSite);
+        }
+
+        return client.SendAsync(request);
+    }
+}
+
+/// <summary>POST /invite plants a cookie, so a foreign page must not be able to make the post, and the body is only as big as a token.</summary>
+public sealed class ChatInvitePostTests(TestWebApplicationFactory factory) : IClassFixture<TestWebApplicationFactory>
+{
+    private HttpClient Client() => factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, BaseAddress = new Uri("https://localhost"), HandleCookies = false });
+
+    private async Task<string> MintAsync()
+    {
+        using var scope = factory.Services.CreateScope();
+        var (_, token) = await scope.ServiceProvider.GetRequiredService<ChatInviteService>().MintAsync(Guid.NewGuid(), "post", CancellationToken.None);
+        return token;
+    }
+
+    [Fact]
+    public async Task A_cross_site_post_with_a_live_token_sets_no_cookie_and_the_same_origin_post_does()
+    {
+        var token = await MintAsync();
+        foreach (var (origin, site) in new (string?, string?)[] { ("https://evil.example", "cross-site"), (null, "cross-site"), (null, "same-site"), (null, null) })
+        {
+            using var refused = await Client().OpenInviteAsync(token, origin, site);
+            Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+            Assert.False(refused.Headers.Contains("Set-Cookie"));
+        }
+
+        using var own = await Client().OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, own.StatusCode);
+        Assert.Contains(own.Headers.GetValues("Set-Cookie"), x => x.StartsWith(ChatInviteService.CookieName + "=", StringComparison.Ordinal));
+        using var fetch = await Client().OpenInviteAsync(token, origin: null, fetchSite: "same-origin");
+        Assert.Equal(HttpStatusCode.Redirect, fetch.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_body_bigger_than_a_token_needs_is_refused_unread()
+    {
+        var token = await MintAsync();
+        using var big = await Client().OpenInviteAsync(token, padding: 3_000_000);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, big.StatusCode);
+        Assert.False(big.Headers.Contains("Set-Cookie"));
+    }
+}
+
+/// <summary>Redemption asks the same question as every other decision: an account already invited through a merge spends no second invite.</summary>
+public sealed class ChatInviteDerivedRedemptionTests
+{
+    [Fact]
+    public async Task A_survivor_invited_through_a_merge_keeps_a_second_invite_unspent()
+    {
+        var world = new AccountMergeLedgerTests.World();
+        var survivor = await world.AccountAsync("survivor", MembershipStatus.Authenticated);
+        var folded = await world.AccountAsync("folded", MembershipStatus.Authenticated);
+        await using (var seed = world.Db())
+        {
+            (await seed.UserAccounts.SingleAsync(x => x.Id == folded.Id)).ChatInvitedAtUtc = new DateTimeOffset(2026, 11, 1, 9, 0, 0, TimeSpan.Zero);
+            await seed.SaveChangesAsync();
+        }
+
+        await world.CommitAsync(await world.MergeAsync(survivor, folded));
+
+        await using var db = world.Db();
+        var service = new ChatInviteService(db, new Bifrost.Web.Features.Shared.AuditTrailService(db, world.Clock), world.Clock,
+            Microsoft.Extensions.Options.Options.Create(new Bifrost.Web.Configuration.BifrostHostOptions()));
+        var (invite, token) = await service.MintAsync(Guid.NewGuid(), "second", CancellationToken.None);
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        http.Request.Headers.Cookie = ChatInviteService.CookieName + "=" + token;
+
+        await service.RedeemCarriedAsync(http, survivor.Id, CancellationToken.None);
+
+        await using var read = world.Db();
+        var row = await read.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == invite.Id);
+        Assert.Null(row.RedeemedAtUtc);
+        Assert.Null((await read.UserAccounts.AsNoTracking().SingleAsync(x => x.Id == survivor.Id)).ChatInvitedAtUtc);
     }
 }

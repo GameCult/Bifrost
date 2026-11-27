@@ -396,11 +396,38 @@ app.MapGet("/invite", (HttpContext httpContext) =>
         "text/html; charset=utf-8");
 }).AllowAnonymous();
 
-app.MapPost("/invite", async (HttpContext httpContext, Bifrost.Web.Features.Invites.ChatInviteService invites, CancellationToken cancellationToken) =>
+// The post is refused cross-site by RequestOriginGuard (no antiforgery cookie exists for a visitor, so a foreign page could otherwise plant
+// its own invite in this browser), and its body is capped to what a token needs before any of it is read.
+app.MapPost("/invite", async (HttpContext httpContext, Bifrost.Web.Features.Invites.ChatInviteService invites, IOptions<BifrostHostOptions> hostOptions, CancellationToken cancellationToken) =>
 {
     httpContext.Response.Headers.CacheControl = "no-store";
     httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
-    var token = httpContext.Request.HasFormContentType ? (await httpContext.Request.ReadFormAsync(cancellationToken))["token"].ToString() : string.Empty;
+    if (!RequestOriginGuard.Allows(httpContext.Request, hostOptions.Value))
+    {
+        return Results.Text("Cross-site invite links are refused.", statusCode: StatusCodes.Status403Forbidden);
+    }
+
+    const int MaxInviteBodyBytes = 1024;
+    if (httpContext.Request.ContentLength > MaxInviteBodyBytes)
+    {
+        return Results.Text("Too large.", statusCode: StatusCodes.Status413PayloadTooLarge);
+    }
+
+    if (httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+    {
+        limit.MaxRequestBodySize = MaxInviteBodyBytes; // a chunked body with no declared length is cut at the same cap
+    }
+
+    string token;
+    try
+    {
+        token = httpContext.Request.HasFormContentType ? (await httpContext.Request.ReadFormAsync(cancellationToken))["token"].ToString() : string.Empty;
+    }
+    catch (Microsoft.AspNetCore.Http.BadHttpRequestException)
+    {
+        return Results.Text("Too large.", statusCode: StatusCodes.Status413PayloadTooLarge);
+    }
+
     if (token.Length is 0 or > 200 || !await invites.IsLiveAsync(token, cancellationToken))
     {
         return Results.Content(
