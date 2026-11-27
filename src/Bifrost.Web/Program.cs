@@ -381,7 +381,9 @@ app.MapPost("/github/webhooks", async (
 app.MapGet("/invite", (HttpContext httpContext) =>
 {
     httpContext.Response.Headers.CacheControl = "no-store";
-    httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
+    // same-origin, not no-referrer: a no-referrer page posts its form with Origin: null, which RequestOriginGuard refuses. The fragment is never in a Referer,
+    // and same-origin sends the Referer to this site only.
+    httpContext.Response.Headers["Referrer-Policy"] = "same-origin";
     return Results.Content(
         """
         <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Invite - Bifrost</title></head>

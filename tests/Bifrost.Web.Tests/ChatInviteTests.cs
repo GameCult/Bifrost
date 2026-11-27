@@ -143,6 +143,8 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         var body = await page.Content.ReadAsStringAsync();
         Assert.DoesNotContain(token, body);
         Assert.Contains("location.hash", body);
+        // The page's policy decides what Origin its form posts with: no-referrer would make it "null", which the guard refuses (see the Origin: null test).
+        Assert.Equal("same-origin", Assert.Single(page.Headers.GetValues("Referrer-Policy")));
         using var oldPath = await Client().GetAsync("/invite/" + token);
         Assert.Equal(HttpStatusCode.NotFound, oldPath.StatusCode);
         Assert.False(oldPath.Headers.Contains("Set-Cookie"));
@@ -433,8 +435,8 @@ public sealed class ChatInviteMergeTests
 
 public static class InviteRequests
 {
-    /// <summary>What the landing page's form does: a same-origin POST of the token.</summary>
-    public static Task<HttpResponseMessage> OpenInviteAsync(this HttpClient client, string token, string? origin = "https://localhost", string? fetchSite = null, int padding = 0)
+    /// <summary>What a browser sends from the landing page's form under its Referrer-Policy: same-origin: the site's Origin and Sec-Fetch-Site: same-origin.</summary>
+    public static Task<HttpResponseMessage> OpenInviteAsync(this HttpClient client, string token, string? origin = "https://localhost", string? fetchSite = "same-origin", int padding = 0)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, "/invite")
         {
@@ -482,6 +484,15 @@ public sealed class ChatInvitePostTests(TestWebApplicationFactory factory) : ICl
         Assert.Contains(own.Headers.GetValues("Set-Cookie"), x => x.StartsWith(ChatInviteService.CookieName + "=", StringComparison.Ordinal));
         using var fetch = await Client().OpenInviteAsync(token, origin: null, fetchSite: "same-origin");
         Assert.Equal(HttpStatusCode.Redirect, fetch.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_post_with_Origin_null_is_refused_which_is_why_the_page_must_not_send_no_referrer()
+    {
+        var token = await MintAsync();
+        using var refused = await Client().OpenInviteAsync(token, origin: "null", fetchSite: "same-origin");
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        Assert.False(refused.Headers.Contains("Set-Cookie"));
     }
 
     [Fact]
