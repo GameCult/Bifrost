@@ -67,10 +67,10 @@ public sealed class IndexModel(
             return Forbid();
         }
 
-        // The mint form carries only the note; the profile form's required fields are not part of this post.
-        ModelState.ClearValidationState(nameof(Profile));
-        if (!ModelState.IsValid)
+        // The mint form carries only the note, so only the note is checked: ModelState also holds the profile form's required fields, which this post never sends.
+        if (string.IsNullOrWhiteSpace(Input.Note) || Input.Note.Length > 500)
         {
+            ModelState.AddModelError($"{nameof(Input)}.{nameof(Input.Note)}", "Say who this invite is for, in at most 500 characters.");
             await LoadAsync(cancellationToken);
             return Page();
         }
