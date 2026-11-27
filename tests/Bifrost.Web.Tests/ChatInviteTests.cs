@@ -81,7 +81,7 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         Assert.Equal(HttpStatusCode.OK, minted.StatusCode);
         var html = await minted.Content.ReadAsStringAsync();
         var token = Link.Match(html).Groups[1].Value;
-        Assert.True(token.Length > 0, html.Length > 3000 ? html[..3000] : html);
+        Assert.True(token.Length > 0, html[html.IndexOf("<h1>")..][..1800]);
 
         var row = Assert.Single((await RowsAsync()).Where(x => x.Note == "for Ada"));
         Assert.Equal(ChatInviteService.Hash(token), row.TokenHash);
