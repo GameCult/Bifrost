@@ -35,7 +35,7 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
     {
         var html = await (await client.GetAsync("/App/Members")).Content.ReadAsStringAsync();
         var token = Regex.Match(html, "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"").Groups[1].Value;
-        Assert.NotEmpty(token);
+        Assert.True(token.Length > 0, html.Length > 3000 ? html[..3000] : html);
         return token;
     }
 
@@ -81,7 +81,7 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         Assert.Equal(HttpStatusCode.OK, minted.StatusCode);
         var html = await minted.Content.ReadAsStringAsync();
         var token = Link.Match(html).Groups[1].Value;
-        Assert.NotEmpty(token);
+        Assert.True(token.Length > 0, html.Length > 3000 ? html[..3000] : html);
 
         var row = Assert.Single((await RowsAsync()).Where(x => x.Note == "for Ada"));
         Assert.Equal(ChatInviteService.Hash(token), row.TokenHash);
@@ -111,7 +111,8 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         var before = (await RowsAsync()).Count;
 
         using var mint = await PostAsync(plain, "Invite", new() { ["Input.Note"] = "nope" });
-        Assert.Equal(HttpStatusCode.Forbidden, mint.StatusCode);
+        Assert.Equal(HttpStatusCode.Found, mint.StatusCode); // Forbid() redirects to the access-denied path
+        Assert.Contains("/Membership/Status", mint.Headers.Location!.OriginalString);
 
         var admin = Client();
         using var _ = await admin.GetAsync("/App/Members");
@@ -119,7 +120,8 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         var keep = Assert.Single((await RowsAsync()).Where(x => x.Note == "keep"));
         using var revoke = await PostAsync(plain, "RevokeInvite", new() { ["inviteId"] = keep.Id.ToString() });
 
-        Assert.Equal(HttpStatusCode.Forbidden, revoke.StatusCode);
+        Assert.Equal(HttpStatusCode.Found, revoke.StatusCode);
+        Assert.Contains("/Membership/Status", revoke.Headers.Location!.OriginalString);
         Assert.Null(Assert.Single((await RowsAsync()).Where(x => x.Id == keep.Id)).RevokedAtUtc);
         Assert.Equal(before + 1, (await RowsAsync()).Count);
         Assert.DoesNotContain("keep", await (await plain.GetAsync("/App/Members")).Content.ReadAsStringAsync());

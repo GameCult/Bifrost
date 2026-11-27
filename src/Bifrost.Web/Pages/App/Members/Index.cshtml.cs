@@ -67,6 +67,8 @@ public sealed class IndexModel(
             return Forbid();
         }
 
+        // The mint form carries only the note; the profile form's required fields are not part of this post.
+        ModelState.ClearValidationState(nameof(Profile));
         if (!ModelState.IsValid)
         {
             await LoadAsync(cancellationToken);
