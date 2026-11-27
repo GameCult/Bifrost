@@ -44,8 +44,8 @@ user stay attached.
   interval, l.34) ends sessions of suspended or deleted subjects, never of a chat-tier account for lacking membership.
 - `MemberRole` (`StandardMember`, `Producer`, `Maintainer`, `LedgerReviewer`, `PlatformAdmin`) are capability
   roles a member holds in addition. They are not the new field.
-- Invites are `MembershipInvitation`, keyed by GitHub login (`MembershipSynchronizationService.cs:39-41`,
-  `Members/Index.cshtml.cs:69-71`). A guest may have no GitHub login at all.
+- Chat invites are `ChatInvite` (see `oidc-issuer.md`, Chat invites), not keyed to any login;
+  a guest may have no GitHub login at all.
 - Heimdall sign-in (`HeimdallAuthService.StartAsync`) with `requireMemberAccess = false` already creates an
   identity-only account at `Authenticated`; with member access it creates `Active`.
 - Nothing exists for room grants, leaving, erasing, or any "estate" in code (estates are rulings and research
@@ -76,8 +76,8 @@ read" would have to be derived in three places. One stored field is one reading.
 
 ## Invite shape
 
-New table `GuestInvitation`, separate from `MembershipInvitation` (which is GitHub-login-keyed and leads to
-approval, not to a guest). Fields:
+New table `GuestInvitation`, separate from `ChatInvite` (which leads to chat, and
+not to a guest). Fields:
 
 | field | rule |
 |---|---|

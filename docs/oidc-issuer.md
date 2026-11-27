@@ -71,7 +71,11 @@ The authorize endpoint reads the cookie session and the same actor facts the `/A
   the return path carries only a short `request_uri`, so `LocalReturnPath.MaxLength` stays 256.
 - Signed in, membership `Suspended`: redirect to the client's `redirect_uri` with `error=access_denied` and
   `error_description=The account is suspended.`
-- Signed in with no membership, `Authenticated` or `PendingApproval` (the chat tier): treated like an active member for
+- Signed in, not suspended, with no `ChatInvitedAtUtc` and a membership that is not `Active` (the chat tier before an invite):
+  `error=access_denied` with `error_description=Chat is by invitation. Open an invite link, then sign in, to chat.`
+  (`OidcEndpoints.NotInvitedDescription`). This follows the suspension and identity refusals and comes before the consent redirect,
+  so an uninvited account is never invited to agree. A desk token (every scope a desk scope) asks no invite.
+- Signed in, invited or `Active`, with no membership or `Authenticated` or `PendingApproval` (the chat tier): treated like an active member for
   sign-in to chat and nothing else. The token carries the same `openid profile` claims; the issuer writes no membership,
   role or vote, and every member or governance surface (`/App`, `/eve/governance`, `/api/sealed-motions`, the fork desk)
   still asks for `Active` itself, so neither the session nor the token opens them.
@@ -97,9 +101,29 @@ The authorize endpoint reads the cookie session and the same actor facts the `/A
   (this path does not revoke the token; the back-channel reconciler below does, when it is configured). There is no refresh token, so refresh needs no gate.
   The logout reconciler ends the sessions of those same accounts; a chat-tier account is never logged out for lacking membership.
 
+## Chat invites
+
+Who may chat is decided here, by the issuer, and nowhere else: an account holding `UserAccount.ChatInvitedAtUtc` or an `Active`
+membership. "Invited" is derived at token time (authorize, token, userinfo, the logout reconciler: `ChatRefusalAsync`) and is never
+copied to MAS or Synapse. Native registration and Heimdall sign-in create accounts that can use the Mill and the member pages; they do not
+reach chat on their own.
+
+- A member with `CanManageMembership` mints an invite on the Members page with a note. The link `https://<host>/invite/<token>` is shown
+  once, on the response to the mint. The token is 32 random bytes; only its SHA-256 (`ChatInvite.TokenHash`) is stored. An invite is valid
+  for 14 days, single use, and can be revoked until redeemed. The audit trail records `chat.invite.minted`, `chat.invite.redeemed` and
+  `chat.invite.revoked`. The payment ledger will later mint the same record through `ChatInviteService.MintAsync`.
+- `GET /invite/{token}`: a live invite sets a one-hour `HttpOnly`, `Secure`, `SameSite=Lax` cookie (`__Host-bifrost_chat_invite`) holding
+  the token and redirects to the sign-in chooser. Anything else (unknown, expired, revoked, redeemed) gets one page, `This link is not valid`,
+  with status 404 and no cookie.
+- Redemption has one owner, `ChatInviteService.RedeemCarriedAsync`, called after the Heimdall completion signs in and after native
+  registration signs in. A request carrying the cookie spends the invite onto the signed-in account (`ChatInvitedAtUtc`, `RedeemedByUserAccountId`)
+  in one save conditioned on the invite still being unredeemed and unrevoked, so of two accounts racing for one link one loses. The cookie
+  is cleared either way. An account that is already invited, or `Active`, keeps the invite unspent. GitHub OAuth sign-in redeems nothing.
+- Sessions that were open for an uninvited, non-`Active` account end at the logout reconciler's next pass, as for any refusal read by `ChatRefusalAsync`.
+
 ## Chat needs a receipt
 
-The issuer is the chat tier: every token it issues is a chat token. Ruled by Meta, 2026-11-11: speaking in chat needs agreement
+The issuer is the chat tier: every token it issues is a chat token. Ruled by Meta, 2026-11-11: speaking in chat needs an invite (above) and agreement
 to the training notice, and nothing else does. A live `ConsentReceipt` for `TrainingNotice.Version` is required (the same
 reading as the consent page's "agreed", `ConsentEndpoints.HasLiveReceiptAsync`); account sign-in, the members page and votes need no
 receipt. A member with no receipt keeps all of those and loses only the chat token until they agree on the consent page.
