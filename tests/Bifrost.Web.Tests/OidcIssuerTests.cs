@@ -193,6 +193,133 @@ public sealed class OidcIssuerTests : IClassFixture<OidcWebApplicationFactory>
     }
 
     [Fact]
+    public async Task An_uninvited_account_gets_no_chat_token_at_authorize_or_exchange()
+    {
+        var (client, identity) = await SignedInAsync(MembershipStatus.Authenticated, "Not Invited", invited: false);
+        var request = NewRequest();
+
+        var redirect = AssertRedirectToClient(await DriveAsync(client, request), request.State);
+
+        Assert.Equal("access_denied", redirect["error"]);
+        Assert.Equal(Bifrost.Web.Features.Oidc.OidcEndpoints.NotInvitedDescription, redirect["error_description"]);
+        Assert.False(redirect.ContainsKey("code"));
+
+        // A code and a token issued while invited stop working when the invite is gone: the same reading at every endpoint.
+        await _factory.SetInvitedAsync(identity, true);
+        var pending = NewRequest();
+        var pendingCode = await CodeAsync(client, pending);
+        var tokens = await CompleteFlowAsync(client);
+        await _factory.SetInvitedAsync(identity, false);
+
+        using var exchange = await TokenAsync(client, pending, pendingCode);
+        var body = await exchange.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.BadRequest, exchange.StatusCode);
+        Assert.Contains("invalid_grant", body);
+        Assert.DoesNotContain("access_token", body);
+        using var userinfo = await UserInfoAsync(tokens.AccessToken);
+        Assert.Equal(HttpStatusCode.Forbidden, userinfo.StatusCode);
+    }
+
+    [Fact]
+    public async Task An_active_member_needs_no_invite()
+    {
+        var (client, identity) = await SignedInAsync(MembershipStatus.Active, "Member", invited: false);
+
+        var tokens = await CompleteFlowAsync(client);
+
+        Assert.Equal(identity, (await ValidateIdTokenAsync(tokens.IdToken, tokens.Request.Nonce)).Claim("preferred_username"));
+        Assert.Null(await _factory.InvitedAtAsync(identity));
+    }
+
+    [Fact]
+    public async Task An_invite_link_is_redeemed_at_native_sign_in_once_and_the_cookie_is_cleared()
+    {
+        var token = await _factory.MintInviteAsync("first");
+        var client = NewClient();
+        using (var opened = await client.OpenInviteAsync(token))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
+            var cookie = Assert.Single(opened.Headers.GetValues("Set-Cookie"), x => x.StartsWith(Bifrost.Web.Features.Invites.ChatInviteService.CookieName + "=", StringComparison.Ordinal));
+            Assert.Contains("httponly", cookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("samesite=lax", cookie, StringComparison.OrdinalIgnoreCase);
+        }
+
+        using var registered = await RegistrationKit.RegisterAsync(client, $"invited-{Guid.NewGuid():N}");
+        Assert.Equal(HttpStatusCode.OK, registered.StatusCode);
+        var identity = (await registered.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("bifrostIdentity").GetString()!.ToLowerInvariant();
+
+        Assert.NotNull(await _factory.InvitedAtAsync(identity));
+        var row = await _factory.InviteRowAsync(token);
+        Assert.Equal(_factory.AccountId(identity), row.RedeemedByUserAccountId);
+        Assert.Contains(registered.Headers.GetValues("Set-Cookie"), x =>
+            x.StartsWith(Bifrost.Web.Features.Invites.ChatInviteService.CookieName + "=;", StringComparison.Ordinal) && x.Contains("expires=", StringComparison.OrdinalIgnoreCase));
+
+        // Invited and agreed (registration carried the notice): chat works with no further step.
+        var tokens = await CompleteFlowAsync(client);
+        Assert.Equal(identity, (await ValidateIdTokenAsync(tokens.IdToken, tokens.Request.Nonce)).Claim("preferred_username"));
+
+        // Single use: a second account carrying the same token is refused and the first keeps it.
+        var other = NewClient();
+        other.DefaultRequestHeaders.Add("Cookie", Bifrost.Web.Features.Invites.ChatInviteService.CookieName + "=" + token);
+        using var second = await RegistrationKit.RegisterAsync(other, $"second-{Guid.NewGuid():N}");
+        var secondIdentity = (await second.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("bifrostIdentity").GetString()!.ToLowerInvariant();
+        Assert.Null(await _factory.InvitedAtAsync(secondIdentity));
+        Assert.Equal(_factory.AccountId(identity), (await _factory.InviteRowAsync(token)).RedeemedByUserAccountId);
+        Assert.NotNull(await _factory.InvitedAtAsync(identity));
+    }
+
+    [Fact]
+    public async Task An_expired_or_revoked_invite_sets_no_cookie_and_redeems_nothing()
+    {
+        var expired = await _factory.MintInviteAsync("expires");
+        var revoked = await _factory.MintInviteAsync("revoked");
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var invites = scope.ServiceProvider.GetRequiredService<Bifrost.Web.Features.Invites.ChatInviteService>();
+            Assert.True(await invites.RevokeAsync((await _factory.InviteRowAsync(revoked)).Id, Guid.NewGuid(), CancellationToken.None));
+        }
+
+        _factory.Clock.Advance(Bifrost.Web.Features.Invites.ChatInviteService.Lifetime + TimeSpan.FromMinutes(1));
+        var fresh = await _factory.MintInviteAsync("fresh");
+
+        foreach (var token in new[] { expired, revoked, "not-a-token" })
+        {
+            using var client = NewClient();
+            using var opened = await client.OpenInviteAsync(token);
+            Assert.Equal(HttpStatusCode.NotFound, opened.StatusCode);
+            Assert.False(opened.Headers.Contains("Set-Cookie"));
+            Assert.DoesNotContain("expire", await opened.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        // A cookie carried anyway (set before the link lapsed) redeems nothing either.
+        var carried = NewClient();
+        carried.DefaultRequestHeaders.Add("Cookie", Bifrost.Web.Features.Invites.ChatInviteService.CookieName + "=" + expired);
+        using var registered = await RegistrationKit.RegisterAsync(carried, $"lapsed-{Guid.NewGuid():N}");
+        var identity = (await registered.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("bifrostIdentity").GetString()!.ToLowerInvariant();
+        Assert.Null(await _factory.InvitedAtAsync(identity));
+        Assert.Null((await _factory.InviteRowAsync(expired)).RedeemedAtUtc);
+
+        using var live = await NewClient().OpenInviteAsync(fresh);
+        Assert.Equal(HttpStatusCode.Redirect, live.StatusCode);
+    }
+
+    [Fact]
+    public async Task The_database_holds_only_the_token_hash()
+    {
+        var token = await _factory.MintInviteAsync("hashed");
+
+        var row = await _factory.InviteRowAsync(token);
+
+        Assert.Equal(Bifrost.Web.Features.Invites.ChatInviteService.Hash(token), row.TokenHash);
+        Assert.NotEqual(token, row.TokenHash);
+        Assert.Equal(64, row.TokenHash.Length);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<Bifrost.Web.Data.BifrostDbContext>();
+        Assert.DoesNotContain(db.ChatInvites.AsNoTracking().AsEnumerable(), x => x.Note == token || x.TokenHash == token);
+        Assert.DoesNotContain(db.AuditEvents.AsNoTracking().AsEnumerable(), x => x.Detail.Contains(token));
+    }
+
+    [Fact]
     public async Task A_chat_tier_account_with_a_reserved_identity_is_still_refused()
     {
         using var factory = new OidcFixedIdentityFactory("eureka", MembershipStatus.Authenticated);
@@ -1029,7 +1156,7 @@ public sealed class OidcIssuerTests : IClassFixture<OidcWebApplicationFactory>
         return identity.ToLowerInvariant();
     }
 
-    private async Task<(HttpClient Client, string Identity)> SignedInAsync(MembershipStatus status, string displayName, ReceiptState receipt = ReceiptState.Current)
+    private async Task<(HttpClient Client, string Identity)> SignedInAsync(MembershipStatus status, string displayName, ReceiptState receipt = ReceiptState.Current, bool invited = true)
     {
         var client = NewClient();
         var identity = await RegisterAsync(client, $"member-{Guid.NewGuid():N}", agree: receipt != ReceiptState.None);
@@ -1040,6 +1167,7 @@ public sealed class OidcIssuerTests : IClassFixture<OidcWebApplicationFactory>
 
         await _factory.SetMembershipAsync(identity, status);
         await _factory.SetDisplayNameAsync(identity, displayName);
+        await _factory.SetInvitedAsync(identity, invited);
         return (client, identity);
     }
 

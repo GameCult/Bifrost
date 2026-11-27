@@ -36,11 +36,6 @@ public sealed class MembershipSynchronizationService(
                 .ThenInclude(x => x.TierSnapshots)
             .SingleOrDefaultAsync(x => x.GitHubUserId == gitHubUserId, cancellationToken);
 
-        var invitation = await dbContext.MembershipInvitations
-            .SingleOrDefaultAsync(
-                x => x.NormalizedGitHubLogin == normalizedLogin && x.RevokedAtUtc == null,
-                cancellationToken);
-
         if (userAccount is null)
         {
             userAccount = new UserAccount
@@ -60,7 +55,7 @@ public sealed class MembershipSynchronizationService(
                 },
                 Membership = new Bifrost.Web.Domain.Membership
                 {
-                    Status = invitation is null ? MembershipStatus.Authenticated : MembershipStatus.PendingApproval,
+                    Status = MembershipStatus.Authenticated,
                     CreatedAtUtc = now
                 }
             };
@@ -88,11 +83,6 @@ public sealed class MembershipSynchronizationService(
                 UserAccountId = userAccount.Id,
                 CreatedAtUtc = now
             };
-
-            if (invitation is not null && userAccount.Membership.Status == MembershipStatus.Authenticated)
-            {
-                userAccount.Membership.Status = MembershipStatus.PendingApproval;
-            }
         }
 
         if (string.IsNullOrWhiteSpace(userAccount.MemberProfile!.Nickname))
@@ -104,12 +94,6 @@ public sealed class MembershipSynchronizationService(
             userAccount,
             userAccount.GitHubLogin,
             cancellationToken);
-
-        if (invitation is not null && invitation.AcceptedByUserAccountId is null)
-        {
-            invitation.AcceptedByUserAccountId = userAccount.Id;
-            invitation.AcceptedAtUtc = now;
-        }
 
         MembershipStatus? promotedFrom = null;
         if (IsBootstrapAdmin(gitHubLogin, bootstrapOptions.Value))

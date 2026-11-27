@@ -138,6 +138,7 @@ builder.Services.AddOptions<RegistrationOptions>().BindConfiguration(Registratio
 builder.Services.AddSingleton<RegistrationChallengeService>();
 builder.Services.AddSingleton<RegistrationRateLimit>();
 builder.Services.AddScoped<NativeRegistration>();
+builder.Services.AddScoped<Bifrost.Web.Features.Invites.ChatInviteService>();
 builder.Services.AddHostedService<SealedBallotCloser>();
 builder.Services.AddOptions<AccountMergeOptions>().BindConfiguration(AccountMergeOptions.SectionName);
 builder.Services.AddScoped<Bifrost.Web.Features.Membership.AccountMergeLedger>();
@@ -374,6 +375,76 @@ app.MapPost("/github/webhooks", async (
     };
 }).AllowAnonymous();
 
+// The invite link is /invite#<token>: the token sits in the fragment, which no browser sends, so it never reaches a request line,
+// an access log, an error log or a Referer. The page reads it and posts it (the body is not logged); a live invite sets a short cookie
+// and goes to the sign-in chooser, anything else gets one page with no detail. The cookie is spent by ChatInviteService.RedeemCarriedAsync after any sign-in.
+app.MapGet("/invite", (HttpContext httpContext) =>
+{
+    httpContext.Response.Headers.CacheControl = "no-store";
+    // same-origin, not no-referrer: a no-referrer page posts its form with Origin: null, which RequestOriginGuard refuses. The fragment is never in a Referer,
+    // and same-origin sends the Referer to this site only.
+    httpContext.Response.Headers["Referrer-Policy"] = "same-origin";
+    return Results.Content(
+        """
+        <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Invite - Bifrost</title></head>
+        <body><main><h1>Opening your invite</h1>
+        <form id="f" method="post" action="/invite"><input type="hidden" name="token" id="t" /><noscript><p>This page needs JavaScript to open your invite.</p></noscript></form>
+        <script>
+        var h = location.hash.slice(1);
+        if (h) { history.replaceState(null, "", "/invite"); document.getElementById("t").value = h; document.getElementById("f").submit(); }
+        else { document.querySelector("h1").textContent = "This link is not valid"; }
+        </script></main></body></html>
+        """,
+        "text/html; charset=utf-8");
+}).AllowAnonymous();
+
+// The post is refused cross-site by RequestOriginGuard (no antiforgery cookie exists for a visitor, so a foreign page could otherwise plant
+// its own invite in this browser), and its body is capped to what a token needs before any of it is read.
+app.MapPost("/invite", async (HttpContext httpContext, Bifrost.Web.Features.Invites.ChatInviteService invites, IOptions<BifrostHostOptions> hostOptions, CancellationToken cancellationToken) =>
+{
+    httpContext.Response.Headers.CacheControl = "no-store";
+    httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
+    if (!RequestOriginGuard.Allows(httpContext.Request, hostOptions.Value))
+    {
+        return Results.Text("Cross-site invite links are refused.", statusCode: StatusCodes.Status403Forbidden);
+    }
+
+    const int MaxInviteBodyBytes = 1024;
+    if (httpContext.Request.ContentLength > MaxInviteBodyBytes)
+    {
+        return Results.Text("Too large.", statusCode: StatusCodes.Status413PayloadTooLarge);
+    }
+
+    if (httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+    {
+        limit.MaxRequestBodySize = MaxInviteBodyBytes; // a chunked body with no declared length is cut at the same cap
+    }
+
+    string token;
+    try
+    {
+        token = httpContext.Request.HasFormContentType ? (await httpContext.Request.ReadFormAsync(cancellationToken))["token"].ToString() : string.Empty;
+    }
+    catch (Microsoft.AspNetCore.Http.BadHttpRequestException)
+    {
+        return Results.Text("Too large.", statusCode: StatusCodes.Status413PayloadTooLarge);
+    }
+
+    if (token.Length is 0 or > 200 || !await invites.IsLiveAsync(token, cancellationToken))
+    {
+        return Results.Content(
+            """
+            <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Invite - Bifrost</title></head>
+            <body><main><h1>This link is not valid</h1></main></body></html>
+            """,
+            "text/html; charset=utf-8",
+            statusCode: StatusCodes.Status404NotFound);
+    }
+
+    invites.Carry(httpContext, token);
+    return Results.Redirect("/auth/sign-in?returnUrl=%2F");
+}).AllowAnonymous();
+
 app.MapGet("/auth/sign-in", async (HttpContext httpContext, IOptions<GitHubOAuthOptions> gitHubOptions) =>
 {
     var returnPath = LocalReturnPath.Parse(httpContext.Request.Query["returnUrl"].ToString());
@@ -388,6 +459,20 @@ app.MapGet("/auth/sign-in", async (HttpContext httpContext, IOptions<GitHubOAuth
     if (!provider.Equals("github", StringComparison.OrdinalIgnoreCase))
     {
         httpContext.Response.Redirect($"/auth/heimdall/{Uri.EscapeDataString(provider)}?returnUrl={Uri.EscapeDataString(returnPath.Value)}");
+        return;
+    }
+
+    // GitHub sign-in spends no invite: its account is made by the per-request sync, and redeeming there would hook every request.
+    // A visitor carrying an invite is told which sign-ins redeem it, instead of being signed in and refused at chat.
+    if (httpContext.Request.Cookies.ContainsKey(Bifrost.Web.Features.Invites.ChatInviteService.CookieName))
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status409Conflict;
+        httpContext.Response.ContentType = "text/html; charset=utf-8";
+        await httpContext.Response.WriteAsync(
+            $"""
+            <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Sign in - Bifrost</title></head>
+            <body><main><h1>Use Discord, Patreon or Twitch to accept this invite</h1><p>GitHub sign-in cannot accept a chat invite. <a href="/auth/sign-in?returnUrl={Uri.EscapeDataString(returnPath.Value)}">Choose another sign-in</a>.</p></main></body></html>
+            """);
         return;
     }
 
@@ -835,6 +920,7 @@ app.MapGet("/auth/heimdall/complete", (HttpContext httpContext) =>
 app.MapPost("/auth/heimdall/complete", async (
     HttpContext httpContext,
     HeimdallAuthService heimdallAuthService,
+    Bifrost.Web.Features.Invites.ChatInviteService chatInvites,
     IOptions<BifrostHostOptions> hostOptions,
     ILogger<HeimdallAuthService> logger,
     CancellationToken cancellationToken) =>
@@ -893,6 +979,11 @@ app.MapPost("/auth/heimdall/complete", async (
             form?["code"].ToString(),
             cancellationToken);
         await httpContext.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, signIn.Principal);
+        if (Guid.TryParse(signIn.Principal.FindFirstValue(ClaimTypes.NameIdentifier), out var signedInAccountId))
+        {
+            await chatInvites.RedeemCarriedAsync(httpContext, signedInAccountId, cancellationToken);
+        }
+
         httpContext.Response.Cookies.Delete(held!.Value.Name, HeimdallAttemptCookie.DeleteOptions());
         return Results.LocalRedirect(signIn.ReturnPath.Value);
     }
@@ -978,6 +1069,10 @@ static async Task WriteSignInChooserAsync(HttpContext httpContext, string return
     httpContext.Response.ContentType = "text/html; charset=utf-8";
     var encodedReturnUrl = Uri.EscapeDataString(returnUrl);
     var escapedReturnUrl = System.Net.WebUtility.HtmlEncode(returnUrl);
+    // GitHub sign-in spends no invite (only Heimdall completion and native registration call RedeemCarriedAsync), so a visitor carrying one is not offered it.
+    var gitHubChoice = httpContext.Request.Cookies.ContainsKey(Bifrost.Web.Features.Invites.ChatInviteService.CookieName)
+        ? string.Empty
+        : $"""<a href="/auth/sign-in?provider=github&returnUrl={encodedReturnUrl}">GitHub <span>OAuth</span></a>""";
     await httpContext.Response.WriteAsync($$"""
         <!doctype html>
         <html lang="en">
@@ -1002,7 +1097,7 @@ static async Task WriteSignInChooserAsync(HttpContext httpContext, string return
               <h1>Create or use a Bifrost patron account</h1>
               <p>Choose a provider to attach this checkout to a Bifrost account. Patron accounts do not automatically grant active member access.</p>
               <div class="providers">
-                <a href="/auth/sign-in?provider=github&returnUrl={{encodedReturnUrl}}">GitHub <span>OAuth</span></a>
+                {{gitHubChoice}}
                 <a class="secondary" href="/auth/heimdall/discord?returnUrl={{encodedReturnUrl}}">Discord <span>Heimdall</span></a>
                 <a class="secondary" href="/auth/heimdall/patreon?returnUrl={{encodedReturnUrl}}">Patreon <span>Heimdall</span></a>
                 <a class="secondary" href="/auth/heimdall/twitch?returnUrl={{encodedReturnUrl}}">Twitch <span>Heimdall</span></a>

@@ -414,6 +414,7 @@ public sealed class OidcLogoutFactory : OidcWebApplicationFactory
         }
 
         await SetMembershipAsync(identity, MembershipStatus.Active);
+        await SetInvitedAsync(identity, true);
         if (suspensionReason is not null)
         {
             using var scope = Services.CreateScope();

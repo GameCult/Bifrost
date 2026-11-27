@@ -22,8 +22,6 @@ public sealed class StatusModel(
 
     public CurrentBifrostActor Actor { get; private set; } = CurrentBifrostActor.Anonymous;
 
-    public MembershipInvitation? Invitation { get; private set; }
-
     public string StatusLabel => Actor.Membership?.Status switch
     {
         MembershipStatus.Active => "Active member",
@@ -44,9 +42,9 @@ public sealed class StatusModel(
     public string StatusMessage => Actor.Membership?.Status switch
     {
         MembershipStatus.Active => "You can participate in projects, claim work, vote on motions, and view the ledger console.",
-        MembershipStatus.PendingApproval => "Your GitHub sign-in matched an invite, but an admin still needs to approve active participation.",
+        MembershipStatus.PendingApproval => "An admin still needs to approve active participation.",
         MembershipStatus.Suspended => "Your account is currently suspended from active participation pending an admin review.",
-        MembershipStatus.Authenticated => "You are signed in, but there is no active invite or approval on your account yet.",
+        MembershipStatus.Authenticated => "You are signed in, but there is no approval on your account yet.",
         _ => "No membership record was found."
     };
 
@@ -56,17 +54,5 @@ public sealed class StatusModel(
         HasMerges = Actor.Merge is not null
             || (Actor.UserAccount is { } account
                 && await dbContext.AccountMerges.AnyAsync(x => x.SurvivorUserAccountId == account.Id || x.FoldedUserAccountId == account.Id, cancellationToken));
-
-        if (Actor.UserAccount is null)
-        {
-            return;
-        }
-
-        Invitation = await dbContext.MembershipInvitations
-            .AsNoTracking()
-            .SingleOrDefaultAsync(
-                x => x.NormalizedGitHubLogin == Actor.UserAccount.NormalizedGitHubLogin &&
-                     x.RevokedAtUtc == null,
-                cancellationToken);
     }
 }

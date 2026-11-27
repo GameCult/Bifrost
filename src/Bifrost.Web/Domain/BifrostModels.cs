@@ -266,6 +266,9 @@ public sealed class UserAccount
 
     public DateTimeOffset LastSeenAtUtc { get; set; }
 
+    /// <summary>When a chat invite was redeemed onto this account. Bifrost's OIDC issuer reads it (or Active membership) to decide who gets a chat token.</summary>
+    public DateTimeOffset? ChatInvitedAtUtc { get; set; }
+
     public MemberProfile? MemberProfile { get; set; }
 
     public Membership? Membership { get; set; }
@@ -413,29 +416,30 @@ public sealed class TierSnapshot
     public Membership Membership { get; set; } = null!;
 }
 
-public sealed class MembershipInvitation
+/// <summary>
+/// An operator-minted, single-use invitation to chat. The link carries a 32-byte random token; only its SHA-256 is stored.
+/// Redeemed onto the account that signs in carrying it (UserAccount.ChatInvitedAtUtc); Bifrost's OIDC issuer reads that fact.
+/// </summary>
+public sealed class ChatInvite
 {
     public Guid Id { get; set; } = Guid.NewGuid();
 
-    public string GitHubLogin { get; set; } = string.Empty;
+    /// <summary>Lowercase hex SHA-256 of the token; the token itself is shown once at minting and never stored.</summary>
+    public string TokenHash { get; set; } = string.Empty;
 
-    public string NormalizedGitHubLogin { get; set; } = string.Empty;
+    public string Note { get; set; } = string.Empty;
 
     public Guid? IssuedByUserAccountId { get; set; }
 
-    public Guid? AcceptedByUserAccountId { get; set; }
-
     public DateTimeOffset IssuedAtUtc { get; set; }
 
-    public DateTimeOffset? AcceptedAtUtc { get; set; }
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+
+    public Guid? RedeemedByUserAccountId { get; set; }
+
+    public DateTimeOffset? RedeemedAtUtc { get; set; }
 
     public DateTimeOffset? RevokedAtUtc { get; set; }
-
-    public string Notes { get; set; } = string.Empty;
-
-    public UserAccount? IssuedByUserAccount { get; set; }
-
-    public UserAccount? AcceptedByUserAccount { get; set; }
 }
 
 public sealed class Project

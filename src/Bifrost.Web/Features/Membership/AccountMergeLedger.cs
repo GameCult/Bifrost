@@ -95,6 +95,18 @@ public sealed class AccountMergeLedger(
     public Task<MergeStanding?> StandingAsync(Guid userAccountId, CancellationToken cancellationToken) =>
         StandingAsync(dbContext, userAccountId, cancellationToken);
 
+    /// <summary>
+    /// The earliest chat-invite time among the accounts folded into this one by merges that stand now (landed, not undone). Derived from
+    /// the merge state on every call, never copied onto the survivor, so undoing merges in any order leaves exactly the merges still standing.
+    /// </summary>
+    public static async Task<DateTimeOffset?> CarriedInviteAsync(BifrostDbContext db, Guid survivorId, CancellationToken cancellationToken) =>
+        await db.AccountMerges.AsNoTracking()
+            .Where(m => m.SurvivorUserAccountId == survivorId && FoldedStates.Contains(m.State))
+            .Join(db.UserAccounts, m => m.FoldedUserAccountId, a => a.Id, (m, a) => a.ChatInvitedAtUtc)
+            .Where(at => at != null)
+            .OrderBy(at => at)
+            .FirstOrDefaultAsync(cancellationToken);
+
     /// <summary>The single reading of standing, shared by the actor accessor and the OIDC refusal, which holds only a context. Derived from the merge state on every call.</summary>
     public static async Task<MergeStanding?> StandingAsync(BifrostDbContext db, Guid userAccountId, CancellationToken cancellationToken)
     {

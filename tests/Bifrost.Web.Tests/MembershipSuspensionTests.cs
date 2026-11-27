@@ -164,7 +164,7 @@ public sealed class MembershipSuspensionTests : IClassFixture<TestWebApplication
         {
             var page = new IndexModel(
                 db, new FixedActor(await ActorAsync(seed.AdminId)), sp.GetRequiredService<AuditTrailService>(),
-                sp.GetRequiredService<MembershipSuspensionService>(), TimeProvider.System);
+                sp.GetRequiredService<MembershipSuspensionService>(), sp.GetRequiredService<Bifrost.Web.Features.Invites.ChatInviteService>(), TimeProvider.System);
             return await page.OnPostApproveAsync(seed.MemberId, CancellationToken.None);
         });
 
@@ -181,7 +181,7 @@ public sealed class MembershipSuspensionTests : IClassFixture<TestWebApplication
         {
             var page = new IndexModel(
                 db, new FixedActor(await ActorAsync(seed.OrdinaryId)), sp.GetRequiredService<AuditTrailService>(),
-                sp.GetRequiredService<MembershipSuspensionService>(), TimeProvider.System);
+                sp.GetRequiredService<MembershipSuspensionService>(), sp.GetRequiredService<Bifrost.Web.Features.Invites.ChatInviteService>(), TimeProvider.System);
             return await page.OnPostSuspendAsync(seed.MemberId, "nope", CancellationToken.None);
         });
 
