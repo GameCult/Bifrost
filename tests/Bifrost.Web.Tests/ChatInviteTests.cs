@@ -81,7 +81,7 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         Assert.Equal(HttpStatusCode.OK, minted.StatusCode);
         var html = await minted.Content.ReadAsStringAsync();
         var token = Link.Match(html).Groups[1].Value;
-        Assert.True(token.Length > 0, html[html.IndexOf("<h1>")..][..1800]);
+        Assert.True(token.Length > 0, "no invite link on the mint response");
 
         var row = Assert.Single((await RowsAsync()).Where(x => x.Note == "for Ada"));
         Assert.Equal(ChatInviteService.Hash(token), row.TokenHash);
@@ -126,6 +126,24 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         Assert.Equal(before + 1, (await RowsAsync()).Count);
         Assert.DoesNotContain("keep", await (await plain.GetAsync("/App/Members")).Content.ReadAsStringAsync());
     }
+    [Fact]
+    public async Task The_chooser_a_carried_invite_lands_on_offers_only_the_sign_ins_that_redeem_it()
+    {
+        var admin = Client();
+        using var _ = await admin.GetAsync("/App/Members");
+        using var minted = await PostAsync(admin, "Invite", new() { ["Input.Note"] = "chooser" });
+        var token = Link.Match(await minted.Content.ReadAsStringAsync()).Groups[1].Value;
+
+        var visitor = Client();
+        var plain = await (await visitor.GetAsync("/auth/sign-in?returnUrl=%2F")).Content.ReadAsStringAsync();
+        Assert.Contains("provider=github", plain);
+
+        using var landed = await visitor.GetAsync("/invite/" + token);
+        Assert.Equal(HttpStatusCode.Redirect, landed.StatusCode);
+        var carried = await (await visitor.GetAsync(landed.Headers.Location)).Content.ReadAsStringAsync();
+        Assert.DoesNotContain("provider=github", carried);
+        Assert.Contains("/auth/heimdall/discord", carried);
+    }
 }
 
 /// <summary>A Heimdall sign-in carrying the invite cookie spends the invite onto the account that signed in.</summary>
@@ -167,6 +185,28 @@ public sealed class ChatInviteHeimdallTests
         Assert.Equal(account.Id, (await host.Db(db => db.ChatInvites.AsNoTracking().SingleAsync(x => x.TokenHash == ChatInviteService.Hash(token)))).RedeemedByUserAccountId);
         Assert.NotNull((await host.Account(first))!.ChatInvitedAtUtc);
         Assert.Contains("chat.invite.redeemed", await host.Db(db => db.AuditEvents.AsNoTracking().Select(x => x.Action).ToListAsync()));
+    }
+
+    [Fact]
+    public async Task An_invite_revoked_after_its_link_was_carried_redeems_nothing()
+    {
+        using var host = new HeimdallHost();
+        string token;
+        using (var scope = host.Services.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var (invite, minted) = await service.MintAsync(Guid.NewGuid(), "revoked in flight", CancellationToken.None);
+            token = minted;
+            Assert.True(await service.RevokeAsync(invite.Id, Guid.NewGuid(), CancellationToken.None));
+        }
+
+        var accountId = HeimdallShapes.NewAccountId();
+        var attempt = await host.StartAsync();
+        var done = await host.CompleteWithHeaderAsync(attempt.Nonce, host.CodeFor(attempt, accountId), $"{attempt.CookieName}={attempt.Cookie}; {ChatInviteService.CookieName}={token}");
+
+        Assert.True(done.SignedIn);
+        Assert.Null((await host.Account(accountId))!.ChatInvitedAtUtc);
+        Assert.Null((await host.Db(db => db.ChatInvites.AsNoTracking().SingleAsync(x => x.TokenHash == ChatInviteService.Hash(token)))).RedeemedAtUtc);
     }
 
     [Fact]
@@ -221,5 +261,129 @@ public sealed class ChatInvitePostgresTests(MergePostgres postgres) : IClassFixt
         Assert.Equal(1, await read.UserAccounts.CountAsync(x => x.ChatInvitedAtUtc != null));
         Assert.Equal(invite.RedeemedByUserAccountId, (await read.UserAccounts.SingleAsync(x => x.ChatInvitedAtUtc != null)).Id);
         Assert.Equal(1, await read.AuditEvents.CountAsync(x => x.Action == "chat.invite.redeemed"));
+    }
+
+    /// <summary>Holds each redemption's save until both have loaded the invite, so the interleave the concurrency token exists for is forced, not left to timing.</summary>
+    private sealed class BothLoadedBeforeEitherSaves : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
+    {
+        private int _arrived;
+        private readonly TaskCompletionSource _both = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
+            Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<ChatInvite>().Any(x => x.State == EntityState.Modified))
+            {
+                if (Interlocked.Increment(ref _arrived) == 2)
+                {
+                    _both.TrySetResult();
+                }
+
+                await _both.Task.WaitAsync(TimeSpan.FromSeconds(20), cancellationToken);
+            }
+
+            return result;
+        }
+    }
+
+    [PostgresFact]
+    public async Task Two_redemptions_that_both_loaded_the_invite_before_either_saved_still_leave_it_with_one()
+    {
+        var world = await postgres.NewWorldAsync(new BothLoadedBeforeEitherSaves());
+        var time = TimeProvider.System;
+        const string token = "interleave-token-0123456789";
+        Guid first, second;
+        await using (var seed = world.Db())
+        {
+            var a = new UserAccount { BifrostIdentity = "inter-a", NormalizedBifrostIdentity = "inter-a", DisplayName = "A" };
+            var b = new UserAccount { BifrostIdentity = "inter-b", NormalizedBifrostIdentity = "inter-b", DisplayName = "B" };
+            seed.UserAccounts.AddRange(a, b);
+            seed.ChatInvites.Add(new ChatInvite { TokenHash = ChatInviteService.Hash(token), Note = "interleave", IssuedAtUtc = time.GetUtcNow(), ExpiresAtUtc = time.GetUtcNow().AddDays(1) });
+            await seed.SaveChangesAsync();
+            (first, second) = (a.Id, b.Id);
+        }
+
+        async Task Redeem(Guid account)
+        {
+            await using var db = world.Db();
+            var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            http.Request.Headers.Cookie = ChatInviteService.CookieName + "=" + token;
+            var options = Microsoft.Extensions.Options.Options.Create(new Bifrost.Web.Configuration.BifrostHostOptions());
+            await new ChatInviteService(db, new Bifrost.Web.Features.Shared.AuditTrailService(db, time), time, options).RedeemCarriedAsync(http, account, CancellationToken.None);
+        }
+
+        await Task.WhenAll(Task.Run(() => Redeem(first)), Task.Run(() => Redeem(second)));
+
+        await using var read = world.Db();
+        var invite = await read.ChatInvites.AsNoTracking().SingleAsync();
+        var invited = await read.UserAccounts.Where(x => x.ChatInvitedAtUtc != null).Select(x => x.Id).ToListAsync();
+        Assert.Single(invited);
+        Assert.Equal(invite.RedeemedByUserAccountId, invited[0]);
+        Assert.Equal(1, await read.AuditEvents.CountAsync(x => x.Action == "chat.invite.redeemed"));
+    }
+}
+
+/// <summary>A merge carries the invited fact to the survivor, keeping the earlier time, and undo gives it back.</summary>
+public sealed class ChatInviteMergeTests
+{
+    private static readonly DateTimeOffset Early = new(2026, 11, 1, 9, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset Late = new(2026, 11, 10, 9, 0, 0, TimeSpan.Zero);
+
+    private static async Task InviteAsync(AccountMergeLedgerTests.World world, UserAccount account, DateTimeOffset at)
+    {
+        await using var db = world.Db();
+        (await db.UserAccounts.SingleAsync(x => x.Id == account.Id)).ChatInvitedAtUtc = at;
+        await db.SaveChangesAsync();
+    }
+
+    private static async Task<DateTimeOffset?> InvitedAsync(AccountMergeLedgerTests.World world, UserAccount account)
+    {
+        await using var db = world.Db();
+        return (await db.UserAccounts.AsNoTracking().SingleAsync(x => x.Id == account.Id)).ChatInvitedAtUtc;
+    }
+
+    [Fact]
+    public async Task An_invited_account_folded_into_an_uninvited_survivor_leaves_the_person_invited_and_undo_gives_it_back()
+    {
+        var world = new AccountMergeLedgerTests.World();
+        var survivor = await world.AccountAsync("survivor", MembershipStatus.Authenticated);
+        var folded = await world.AccountAsync("folded", MembershipStatus.Authenticated);
+        await InviteAsync(world, folded, Early);
+
+        var merge = await world.CommitAsync(await world.MergeAsync(survivor, folded));
+
+        Assert.Equal(Early, await InvitedAsync(world, survivor));
+        Assert.Contains(await world.JournalAsync(merge), e => e is { Kind: AccountMergeEntryKind.ChatInvite, Action: AccountMergeEntryAction.Moved });
+
+        await world.SetStateAsync(merge, AccountMergeState.HeimdallReversed);
+        await using (var db = world.Db())
+        {
+            await world.Ledger(db).UndoLocalAsync(merge.Id, default);
+        }
+
+        Assert.Null(await InvitedAsync(world, survivor));
+        Assert.Contains(await world.JournalAsync(merge), e => e is { Kind: AccountMergeEntryKind.ChatInvite, Action: AccountMergeEntryAction.Restored });
+    }
+
+    [Fact]
+    public async Task When_both_were_invited_the_survivor_keeps_the_earlier_time()
+    {
+        var world = new AccountMergeLedgerTests.World();
+        var survivor = await world.AccountAsync("survivor", MembershipStatus.Authenticated);
+        var folded = await world.AccountAsync("folded", MembershipStatus.Authenticated);
+        await InviteAsync(world, survivor, Late);
+        await InviteAsync(world, folded, Early);
+        await world.CommitAsync(await world.MergeAsync(survivor, folded));
+        Assert.Equal(Early, await InvitedAsync(world, survivor));
+
+        var other = await world.AccountAsync("other", MembershipStatus.Authenticated);
+        var kept = await world.AccountAsync("kept", MembershipStatus.Authenticated);
+        await InviteAsync(world, kept, Early);
+        await InviteAsync(world, other, Late);
+        var second = await world.CommitAsync(await world.MergeAsync(kept, other));
+        Assert.Equal(Early, await InvitedAsync(world, kept));
+        Assert.DoesNotContain(await world.JournalAsync(second), e => e.Kind == AccountMergeEntryKind.ChatInvite);
     }
 }
