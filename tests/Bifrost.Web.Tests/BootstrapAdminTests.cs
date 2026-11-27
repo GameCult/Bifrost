@@ -147,7 +147,7 @@ public sealed class BootstrapAdminTests
         var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
         var actor = new CurrentBifrostActor(true, await db.UserAccounts.Include(x => x.Membership!).ThenInclude(x => x.RoleAssignments).SingleAsync(x => x.Id == by));
         var page = new IndexModel(db, new FixedActor(actor), scope.ServiceProvider.GetRequiredService<AuditTrailService>(),
-            scope.ServiceProvider.GetRequiredService<MembershipSuspensionService>(), TimeProvider.System);
+            scope.ServiceProvider.GetRequiredService<MembershipSuspensionService>(), scope.ServiceProvider.GetRequiredService<Bifrost.Web.Features.Invites.ChatInviteService>(), TimeProvider.System);
         Assert.IsType<RedirectToPageResult>(await page.OnPostToggleRoleAsync(target, role, CancellationToken.None));
     }
 
