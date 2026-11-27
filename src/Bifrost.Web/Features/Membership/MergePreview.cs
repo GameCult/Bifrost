@@ -26,6 +26,8 @@ public static class MergePreview
                     $"{Count(n, "appraisal")} of the other account are set aside: the kept account already appraised the same thing or cannot.",
                 (AccountMergeEntryKind.Membership, AccountMergeEntryAction.Closed) =>
                     "The other account's membership closes; the kept account's membership stays.",
+                (AccountMergeEntryKind.ChatInvite, AccountMergeEntryAction.Moved) =>
+                    "The kept account carries the other account's chat invite.",
                 (AccountMergeEntryKind.Standing, _) =>
                     "The kept account is suspended too, because the other account is.",
                 (AccountMergeEntryKind.PatronSupportEvent, AccountMergeEntryAction.Moved) =>

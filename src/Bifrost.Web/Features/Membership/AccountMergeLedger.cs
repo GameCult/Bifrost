@@ -417,6 +417,18 @@ public sealed class AccountMergeLedger(
                         Record(entry, restore);
                         break;
                     }
+                    case (AccountMergeEntryKind.ChatInvite, AccountMergeEntryAction.Moved):
+                    {
+                        // Only while the survivor still holds exactly the time this merge set; a redemption since owns the fact now.
+                        var restore = DateTimeOffset.TryParse(entry.PriorText, CultureInfo.InvariantCulture, DateTimeStyles.None, out var set) && survivor.ChatInvitedAtUtc == set;
+                        if (restore)
+                        {
+                            survivor.ChatInvitedAtUtc = entry.PriorAtUtc;
+                        }
+
+                        Record(entry, restore);
+                        break;
+                    }
                     case (AccountMergeEntryKind.Standing, AccountMergeEntryAction.Suspended):
                     {
                         // Only while the survivor still carries exactly this merge's suspension; an admin who changed it since owns the standing now.
@@ -625,6 +637,13 @@ public sealed class AccountMergeLedger(
         {
             entries.Add(new MergePlanEntry(AccountMergeEntryKind.Membership, AccountMergeEntryAction.Closed, foldedMembership.Id, null, foldedMembership.Status.ToString()));
             effects.Add((_, _) => foldedMembership.Status = MembershipStatus.Merged);
+        }
+
+        // The person was invited if either account was: the survivor keeps the earlier time. The journal holds the survivor's prior time (PriorAtUtc, null when none) and the time set (PriorText).
+        if (folded.ChatInvitedAtUtc is { } foldedInvited && (survivor.ChatInvitedAtUtc is not { } survivorInvited || foldedInvited < survivorInvited))
+        {
+            entries.Add(new MergePlanEntry(AccountMergeEntryKind.ChatInvite, AccountMergeEntryAction.Moved, survivorId, foldedId, foldedInvited.ToString("O", CultureInfo.InvariantCulture), survivor.ChatInvitedAtUtc));
+            effects.Add((_, _) => survivor.ChatInvitedAtUtc = foldedInvited);
         }
 
         var foldedVotes = await dbContext.Votes
