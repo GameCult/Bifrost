@@ -183,3 +183,43 @@ public sealed class ChatInviteHeimdallTests
         Assert.Null((await host.Account(accountId))!.ChatInvitedAtUtc);
     }
 }
+
+/// <summary>The single-use fact rests on a concurrency token and the migration, which the in-memory provider does not enforce: proven on a real server (skipped without BIFROST_TEST_PG).</summary>
+public sealed class ChatInvitePostgresTests(MergePostgres postgres) : IClassFixture<MergePostgres>
+{
+    [PostgresFact]
+    public async Task Two_accounts_racing_for_one_link_leave_it_with_exactly_one_and_the_token_is_stored_only_hashed()
+    {
+        var world = await postgres.NewWorldAsync();
+        var time = TimeProvider.System;
+        const string token = "race-token-0123456789";
+        Guid first, second;
+        await using (var seed = world.Db())
+        {
+            var a = new UserAccount { BifrostIdentity = "racer-a", NormalizedBifrostIdentity = "racer-a", DisplayName = "A" };
+            var b = new UserAccount { BifrostIdentity = "racer-b", NormalizedBifrostIdentity = "racer-b", DisplayName = "B" };
+            seed.UserAccounts.AddRange(a, b);
+            seed.ChatInvites.Add(new ChatInvite { TokenHash = ChatInviteService.Hash(token), Note = "race", IssuedAtUtc = time.GetUtcNow(), ExpiresAtUtc = time.GetUtcNow().AddDays(1) });
+            await seed.SaveChangesAsync();
+            (first, second) = (a.Id, b.Id);
+        }
+
+        async Task Redeem(Guid account)
+        {
+            await using var db = world.Db();
+            var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            http.Request.Headers.Cookie = ChatInviteService.CookieName + "=" + token;
+            var options = Microsoft.Extensions.Options.Options.Create(new Bifrost.Web.Configuration.BifrostHostOptions());
+            await new ChatInviteService(db, new Bifrost.Web.Features.Shared.AuditTrailService(db, time), time, options).RedeemCarriedAsync(http, account, CancellationToken.None);
+        }
+
+        await Task.WhenAll(Task.Run(() => Redeem(first)), Task.Run(() => Redeem(second)));
+
+        await using var read = world.Db();
+        var invite = await read.ChatInvites.AsNoTracking().SingleAsync();
+        Assert.NotNull(invite.RedeemedByUserAccountId);
+        Assert.Equal(1, await read.UserAccounts.CountAsync(x => x.ChatInvitedAtUtc != null));
+        Assert.Equal(invite.RedeemedByUserAccountId, (await read.UserAccounts.SingleAsync(x => x.ChatInvitedAtUtc != null)).Id);
+        Assert.Equal(1, await read.AuditEvents.CountAsync(x => x.Action == "chat.invite.redeemed"));
+    }
+}
