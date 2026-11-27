@@ -108,17 +108,17 @@ membership. "Invited" is derived at token time (authorize, token, userinfo, the 
 copied to MAS or Synapse. Native registration and Heimdall sign-in create accounts that can use the Mill and the member pages; they do not
 reach chat on their own.
 
-- A member with `CanManageMembership` mints an invite on the Members page with a note. The link `https://<host>/invite/<token>` is shown
+- A member with `CanManageMembership` mints an invite on the Members page with a note. The link `https://<host>/invite#<token>` is shown
   once, on the response to the mint. The token is 32 random bytes; only its SHA-256 (`ChatInvite.TokenHash`) is stored. An invite is valid
   for 14 days, single use, and can be revoked until redeemed. The audit trail records `chat.invite.minted`, `chat.invite.redeemed` and
   `chat.invite.revoked`. The payment ledger will later mint the same record through `ChatInviteService.MintAsync`.
-- `GET /invite/{token}`: a live invite sets a one-hour `HttpOnly`, `Secure`, `SameSite=Lax` cookie (`__Host-bifrost_chat_invite`) holding
+- `GET /invite` serves a page that reads the token from the URL fragment (never sent to a server, so in no request line, access log, error log or Referer) and posts it to `POST /invite`. A live invite sets a one-hour `HttpOnly`, `Secure`, `SameSite=Lax` cookie (`__Host-bifrost_chat_invite`) holding
   the token and redirects to the sign-in chooser. Anything else (unknown, expired, revoked, redeemed) gets one page, `This link is not valid`,
   with status 404 and no cookie.
 - Redemption has one owner, `ChatInviteService.RedeemCarriedAsync`, called after the Heimdall completion signs in and after native
   registration signs in. A request carrying the cookie spends the invite onto the signed-in account (`ChatInvitedAtUtc`, `RedeemedByUserAccountId`)
   in one save conditioned on the invite still being unredeemed and unrevoked, so of two accounts racing for one link one loses. The cookie
-  is cleared either way. An account that is already invited, or `Active`, keeps the invite unspent. GitHub OAuth sign-in redeems nothing.
+  is cleared either way. An account that is already invited, or `Active`, keeps the invite unspent. GitHub OAuth sign-in redeems nothing, so `/auth/sign-in?provider=github` answers 409 with the sign-ins that do while the cookie is carried. A merge carries no copy of the fact: an account counts as invited while any merge standing into it folded an invited account (`AccountMergeLedger.CarriedInviteAsync`), so undoing merges in any order leaves what the standing merges give.
 - Sessions that were open for an uninvited, non-`Active` account end at the logout reconciler's next pass, as for any refusal read by `ChatRefusalAsync`.
 
 ## Chat needs a receipt
