@@ -1006,6 +1006,10 @@ static async Task WriteSignInChooserAsync(HttpContext httpContext, string return
     httpContext.Response.ContentType = "text/html; charset=utf-8";
     var encodedReturnUrl = Uri.EscapeDataString(returnUrl);
     var escapedReturnUrl = System.Net.WebUtility.HtmlEncode(returnUrl);
+    // GitHub sign-in spends no invite (only Heimdall completion and native registration call RedeemCarriedAsync), so a visitor carrying one is not offered it.
+    var gitHubChoice = httpContext.Request.Cookies.ContainsKey(Bifrost.Web.Features.Invites.ChatInviteService.CookieName)
+        ? string.Empty
+        : $"""<a href="/auth/sign-in?provider=github&returnUrl={encodedReturnUrl}">GitHub <span>OAuth</span></a>""";
     await httpContext.Response.WriteAsync($$"""
         <!doctype html>
         <html lang="en">
@@ -1030,7 +1034,7 @@ static async Task WriteSignInChooserAsync(HttpContext httpContext, string return
               <h1>Create or use a Bifrost patron account</h1>
               <p>Choose a provider to attach this checkout to a Bifrost account. Patron accounts do not automatically grant active member access.</p>
               <div class="providers">
-                <a href="/auth/sign-in?provider=github&returnUrl={{encodedReturnUrl}}">GitHub <span>OAuth</span></a>
+                {{gitHubChoice}}
                 <a class="secondary" href="/auth/heimdall/discord?returnUrl={{encodedReturnUrl}}">Discord <span>Heimdall</span></a>
                 <a class="secondary" href="/auth/heimdall/patreon?returnUrl={{encodedReturnUrl}}">Patreon <span>Heimdall</span></a>
                 <a class="secondary" href="/auth/heimdall/twitch?returnUrl={{encodedReturnUrl}}">Twitch <span>Heimdall</span></a>
