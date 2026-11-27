@@ -239,6 +239,47 @@ Rollback signs members out again (the old release reads the old cookie names); s
    `pg_restore` from it, then `shred -u` the copy and `rmdir $S`; readback `test ! -e $S`. The dump itself stays root-only.
 6. Leave the failed release directory for diagnosis; do not delete it in the window.
 
+## Rolling back the chat invite release
+
+Release `hands/bifrost-chat-invite` drops `MembershipInvitations` and adds `ChatInvites` and `UserAccounts.ChatInvitedAtUtc`
+(migration `20261127120000_AddChatInvites`). So the symlink move above is **not enough** after it has migrated: the previous
+binary reads `MembershipInvitations` on every GitHub sign-in and throws. Roll back the schema with the binary.
+
+The host has no `dotnet ef`, so the migration's `Down` is applied as the SQL below, by the `postgres` superuser against the
+`bifrost` database, with the service stopped. It recreates the old table empty and removes the new ones, in one transaction.
+**It discards every minted invite and every redemption**, and the invited fact on each account; the operator mints
+the invites again on the next release.
+
+```sql
+BEGIN;
+DROP TABLE "ChatInvites";
+ALTER TABLE "UserAccounts" DROP COLUMN "ChatInvitedAtUtc";
+CREATE TABLE "MembershipInvitations" (
+    "Id" uuid NOT NULL,
+    "GitHubLogin" character varying(120) NOT NULL,
+    "NormalizedGitHubLogin" character varying(120) NOT NULL,
+    "IssuedByUserAccountId" uuid NULL,
+    "AcceptedByUserAccountId" uuid NULL,
+    "IssuedAtUtc" timestamp with time zone NOT NULL,
+    "AcceptedAtUtc" timestamp with time zone NULL,
+    "RevokedAtUtc" timestamp with time zone NULL,
+    "Notes" text NOT NULL,
+    CONSTRAINT "PK_MembershipInvitations" PRIMARY KEY ("Id"),
+    CONSTRAINT "FK_MembershipInvitations_UserAccounts_AcceptedByUserAccountId" FOREIGN KEY ("AcceptedByUserAccountId") REFERENCES "UserAccounts" ("Id") ON DELETE SET NULL,
+    CONSTRAINT "FK_MembershipInvitations_UserAccounts_IssuedByUserAccountId" FOREIGN KEY ("IssuedByUserAccountId") REFERENCES "UserAccounts" ("Id") ON DELETE SET NULL
+);
+CREATE INDEX "IX_MembershipInvitations_AcceptedByUserAccountId" ON "MembershipInvitations" ("AcceptedByUserAccountId");
+CREATE INDEX "IX_MembershipInvitations_IssuedByUserAccountId" ON "MembershipInvitations" ("IssuedByUserAccountId");
+CREATE UNIQUE INDEX "IX_MembershipInvitations_NormalizedGitHubLogin" ON "MembershipInvitations" ("NormalizedGitHubLogin");
+DELETE FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261127120000_AddChatInvites';
+COMMIT;
+```
+
+Then point `/srv/bifrost/app/current` at the previous release and start it, as in Rollback. Go **only this far**: the same release
+also brings `AddAccountMergeSaga`, whose `Down` refuses while any merge row exists, so never roll
+the schema back past `20261114140000_AddAccountMergeNoticeAcks` once a merge has been made. The live-PG test
+`Reverting_the_migration_is_refused_while_any_merge_exists` pins that refusal and the `Down` through `AddChatInvites`.
+
 ## What this plan does not do
 
 It does not deploy, does not add an Idunn recipe, and does not touch `bifrost-watchdog-notice.timer`. The
