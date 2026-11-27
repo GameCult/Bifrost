@@ -13,7 +13,7 @@ namespace Bifrost.Web.Tests;
 /// <summary>The Members page mints, lists and revokes chat invites; only a membership manager may. The link is shown once.</summary>
 public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : IClassFixture<TestWebApplicationFactory>
 {
-    private static readonly Regex Link = new("https://localhost/invite/([A-Za-z0-9_-]+)", RegexOptions.Compiled);
+    private static readonly Regex Link = new("https://localhost/invite#([A-Za-z0-9_-]+)", RegexOptions.Compiled);
 
     private HttpClient Client(string? bifrostIdentity = null)
     {
@@ -96,7 +96,7 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         using var revoked = await PostAsync(admin, "RevokeInvite", new() { ["inviteId"] = row.Id.ToString() });
         Assert.Equal(HttpStatusCode.Redirect, revoked.StatusCode);
         Assert.NotNull(Assert.Single((await RowsAsync()).Where(x => x.Id == row.Id)).RevokedAtUtc);
-        using var opened = await Client().GetAsync("/invite/" + token);
+        using var opened = await Client().PostAsync("/invite", new FormUrlEncodedContent(new Dictionary<string, string> { ["token"] = token }));
         Assert.Equal(HttpStatusCode.NotFound, opened.StatusCode);
         Assert.Contains("chat.invite.minted", await AuditActionsAsync());
         Assert.Contains("chat.invite.revoked", await AuditActionsAsync());
@@ -126,6 +126,28 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         Assert.Equal(before + 1, (await RowsAsync()).Count);
         Assert.DoesNotContain("keep", await (await plain.GetAsync("/App/Members")).Content.ReadAsStringAsync());
     }
+
+    [Fact]
+    public async Task The_token_never_travels_in_a_request_line_the_link_keeps_it_in_the_fragment()
+    {
+        var admin = Client();
+        using var _ = await admin.GetAsync("/App/Members");
+        using var minted = await PostAsync(admin, "Invite", new() { ["Input.Note"] = "fragment" });
+        var html = await minted.Content.ReadAsStringAsync();
+        var token = Link.Match(html).Groups[1].Value;
+        Assert.Contains("/invite#" + token, html);
+
+        // The landing page carries no token and posts what its fragment holds; the old path form opens nothing.
+        using var page = await Client().GetAsync("/invite");
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        var body = await page.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(token, body);
+        Assert.Contains("location.hash", body);
+        using var oldPath = await Client().GetAsync("/invite/" + token);
+        Assert.Equal(HttpStatusCode.NotFound, oldPath.StatusCode);
+        Assert.False(oldPath.Headers.Contains("Set-Cookie"));
+    }
+
     [Fact]
     public async Task The_chooser_a_carried_invite_lands_on_offers_only_the_sign_ins_that_redeem_it()
     {
@@ -138,11 +160,18 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         var plain = await (await visitor.GetAsync("/auth/sign-in?returnUrl=%2F")).Content.ReadAsStringAsync();
         Assert.Contains("provider=github", plain);
 
-        using var landed = await visitor.GetAsync("/invite/" + token);
+        using var landed = await visitor.PostAsync("/invite", new FormUrlEncodedContent(new Dictionary<string, string> { ["token"] = token }));
         Assert.Equal(HttpStatusCode.Redirect, landed.StatusCode);
         var carried = await (await visitor.GetAsync(landed.Headers.Location)).Content.ReadAsStringAsync();
         Assert.DoesNotContain("provider=github", carried);
         Assert.Contains("/auth/heimdall/discord", carried);
+
+        // The hand-typed URL is refused with the way forward; without the cookie it is not.
+        using var typed = await visitor.GetAsync("/auth/sign-in?provider=github&returnUrl=%2F");
+        Assert.Equal(HttpStatusCode.Conflict, typed.StatusCode);
+        Assert.Contains("Discord, Patreon or Twitch", await typed.Content.ReadAsStringAsync());
+        using var bare = await Client().GetAsync("/auth/sign-in?provider=github&returnUrl=%2F");
+        Assert.NotEqual(HttpStatusCode.Conflict, bare.StatusCode);
     }
 }
 
@@ -325,65 +354,79 @@ public sealed class ChatInvitePostgresTests(MergePostgres postgres) : IClassFixt
     }
 }
 
-/// <summary>A merge carries the invited fact to the survivor, keeping the earlier time, and undo gives it back.</summary>
+/// <summary>An account merge leaves the person invited while the merge stands: the fact is read from the merges that stand, never copied, so undo in any order leaves what the surviving merges give.</summary>
 public sealed class ChatInviteMergeTests
 {
     private static readonly DateTimeOffset Early = new(2026, 11, 1, 9, 0, 0, TimeSpan.Zero);
     private static readonly DateTimeOffset Late = new(2026, 11, 10, 9, 0, 0, TimeSpan.Zero);
 
-    private static async Task InviteAsync(AccountMergeLedgerTests.World world, UserAccount account, DateTimeOffset at)
+    private static async Task<UserAccount> AccountAsync(AccountMergeLedgerTests.World world, string name, DateTimeOffset? invitedAt = null)
     {
-        await using var db = world.Db();
-        (await db.UserAccounts.SingleAsync(x => x.Id == account.Id)).ChatInvitedAtUtc = at;
-        await db.SaveChangesAsync();
-    }
-
-    private static async Task<DateTimeOffset?> InvitedAsync(AccountMergeLedgerTests.World world, UserAccount account)
-    {
-        await using var db = world.Db();
-        return (await db.UserAccounts.AsNoTracking().SingleAsync(x => x.Id == account.Id)).ChatInvitedAtUtc;
-    }
-
-    [Fact]
-    public async Task An_invited_account_folded_into_an_uninvited_survivor_leaves_the_person_invited_and_undo_gives_it_back()
-    {
-        var world = new AccountMergeLedgerTests.World();
-        var survivor = await world.AccountAsync("survivor", MembershipStatus.Authenticated);
-        var folded = await world.AccountAsync("folded", MembershipStatus.Authenticated);
-        await InviteAsync(world, folded, Early);
-
-        var merge = await world.CommitAsync(await world.MergeAsync(survivor, folded));
-
-        Assert.Equal(Early, await InvitedAsync(world, survivor));
-        Assert.Contains(await world.JournalAsync(merge), e => e is { Kind: AccountMergeEntryKind.ChatInvite, Action: AccountMergeEntryAction.Moved });
-
-        await world.SetStateAsync(merge, AccountMergeState.HeimdallReversed);
-        await using (var db = world.Db())
+        var account = await world.AccountAsync(name, MembershipStatus.Authenticated);
+        if (invitedAt is { } at)
         {
-            await world.Ledger(db).UndoLocalAsync(merge.Id, default);
+            await using var db = world.Db();
+            (await db.UserAccounts.SingleAsync(x => x.Id == account.Id)).ChatInvitedAtUtc = at;
+            await db.SaveChangesAsync();
         }
 
-        Assert.Null(await InvitedAsync(world, survivor));
-        Assert.Contains(await world.JournalAsync(merge), e => e is { Kind: AccountMergeEntryKind.ChatInvite, Action: AccountMergeEntryAction.Restored });
+        return account;
+    }
+
+    private static async Task<bool> RefusedAsNotInvitedAsync(AccountMergeLedgerTests.World world, UserAccount account)
+    {
+        await using var db = world.Db();
+        return await Bifrost.Web.Features.Oidc.OidcEndpoints.ChatRefusalAsync(db, account.Id.ToString(), default) == Bifrost.Web.Features.Oidc.OidcEndpoints.NotInvitedDescription;
+    }
+
+    private static async Task UndoAsync(AccountMergeLedgerTests.World world, AccountMerge merge)
+    {
+        await world.SetStateAsync(merge, AccountMergeState.HeimdallReversed);
+        await using var db = world.Db();
+        await world.Ledger(db).UndoLocalAsync(merge.Id, default);
     }
 
     [Fact]
-    public async Task When_both_were_invited_the_survivor_keeps_the_earlier_time()
+    public async Task An_invited_account_folded_into_an_uninvited_survivor_leaves_the_person_invited_until_the_merge_is_undone()
     {
         var world = new AccountMergeLedgerTests.World();
-        var survivor = await world.AccountAsync("survivor", MembershipStatus.Authenticated);
-        var folded = await world.AccountAsync("folded", MembershipStatus.Authenticated);
-        await InviteAsync(world, survivor, Late);
-        await InviteAsync(world, folded, Early);
-        await world.CommitAsync(await world.MergeAsync(survivor, folded));
-        Assert.Equal(Early, await InvitedAsync(world, survivor));
+        var survivor = await AccountAsync(world, "survivor");
+        var folded = await AccountAsync(world, "folded", Early);
+        Assert.True(await RefusedAsNotInvitedAsync(world, survivor));
 
-        var other = await world.AccountAsync("other", MembershipStatus.Authenticated);
-        var kept = await world.AccountAsync("kept", MembershipStatus.Authenticated);
-        await InviteAsync(world, kept, Early);
-        await InviteAsync(world, other, Late);
-        var second = await world.CommitAsync(await world.MergeAsync(kept, other));
-        Assert.Equal(Early, await InvitedAsync(world, kept));
-        Assert.DoesNotContain(await world.JournalAsync(second), e => e.Kind == AccountMergeEntryKind.ChatInvite);
+        var merge = await world.CommitAsync(await world.MergeAsync(survivor, folded));
+        Assert.False(await RefusedAsNotInvitedAsync(world, survivor));
+
+        await UndoAsync(world, merge);
+        Assert.True(await RefusedAsNotInvitedAsync(world, survivor));
+    }
+
+    [Fact]
+    public async Task A_folded_account_that_was_never_invited_gives_the_survivor_nothing()
+    {
+        var world = new AccountMergeLedgerTests.World();
+        var survivor = await AccountAsync(world, "survivor");
+        var folded = await AccountAsync(world, "folded");
+        await world.CommitAsync(await world.MergeAsync(survivor, folded));
+        Assert.True(await RefusedAsNotInvitedAsync(world, survivor));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Two_invited_accounts_merged_into_one_survivor_undone_in_either_order_leave_the_survivor_uninvited(bool earlierMergeFirst)
+    {
+        var world = new AccountMergeLedgerTests.World();
+        var survivor = await AccountAsync(world, "survivor");
+        var late = await AccountAsync(world, "late", Late);
+        var early = await AccountAsync(world, "early", Early);
+        var first = await world.CommitAsync(await world.MergeAsync(survivor, late));
+        var second = await world.CommitAsync(await world.MergeAsync(survivor, early));
+
+        await UndoAsync(world, earlierMergeFirst ? first : second);
+        Assert.False(await RefusedAsNotInvitedAsync(world, survivor)); // the other merge still stands
+
+        await UndoAsync(world, earlierMergeFirst ? second : first);
+        Assert.True(await RefusedAsNotInvitedAsync(world, survivor));
     }
 }

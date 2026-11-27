@@ -95,6 +95,18 @@ public sealed class AccountMergeLedger(
     public Task<MergeStanding?> StandingAsync(Guid userAccountId, CancellationToken cancellationToken) =>
         StandingAsync(dbContext, userAccountId, cancellationToken);
 
+    /// <summary>
+    /// The earliest chat-invite time among the accounts folded into this one by merges that stand now (landed, not undone). Derived from
+    /// the merge state on every call, never copied onto the survivor, so undoing merges in any order leaves exactly the merges still standing.
+    /// </summary>
+    public static async Task<DateTimeOffset?> CarriedInviteAsync(BifrostDbContext db, Guid survivorId, CancellationToken cancellationToken) =>
+        await db.AccountMerges.AsNoTracking()
+            .Where(m => m.SurvivorUserAccountId == survivorId && FoldedStates.Contains(m.State))
+            .Join(db.UserAccounts, m => m.FoldedUserAccountId, a => a.Id, (m, a) => a.ChatInvitedAtUtc)
+            .Where(at => at != null)
+            .OrderBy(at => at)
+            .FirstOrDefaultAsync(cancellationToken);
+
     /// <summary>The single reading of standing, shared by the actor accessor and the OIDC refusal, which holds only a context. Derived from the merge state on every call.</summary>
     public static async Task<MergeStanding?> StandingAsync(BifrostDbContext db, Guid userAccountId, CancellationToken cancellationToken)
     {
@@ -417,18 +429,6 @@ public sealed class AccountMergeLedger(
                         Record(entry, restore);
                         break;
                     }
-                    case (AccountMergeEntryKind.ChatInvite, AccountMergeEntryAction.Moved):
-                    {
-                        // Only while the survivor still holds exactly the time this merge set; a redemption since owns the fact now.
-                        var restore = DateTimeOffset.TryParse(entry.PriorText, CultureInfo.InvariantCulture, DateTimeStyles.None, out var set) && survivor.ChatInvitedAtUtc == set;
-                        if (restore)
-                        {
-                            survivor.ChatInvitedAtUtc = entry.PriorAtUtc;
-                        }
-
-                        Record(entry, restore);
-                        break;
-                    }
                     case (AccountMergeEntryKind.Standing, AccountMergeEntryAction.Suspended):
                     {
                         // Only while the survivor still carries exactly this merge's suspension; an admin who changed it since owns the standing now.
@@ -637,13 +637,6 @@ public sealed class AccountMergeLedger(
         {
             entries.Add(new MergePlanEntry(AccountMergeEntryKind.Membership, AccountMergeEntryAction.Closed, foldedMembership.Id, null, foldedMembership.Status.ToString()));
             effects.Add((_, _) => foldedMembership.Status = MembershipStatus.Merged);
-        }
-
-        // The person was invited if either account was: the survivor keeps the earlier time. The journal holds the survivor's prior time (PriorAtUtc, null when none) and the time set (PriorText).
-        if (folded.ChatInvitedAtUtc is { } foldedInvited && (survivor.ChatInvitedAtUtc is not { } survivorInvited || foldedInvited < survivorInvited))
-        {
-            entries.Add(new MergePlanEntry(AccountMergeEntryKind.ChatInvite, AccountMergeEntryAction.Moved, survivorId, foldedId, foldedInvited.ToString("O", CultureInfo.InvariantCulture), survivor.ChatInvitedAtUtc));
-            effects.Add((_, _) => survivor.ChatInvitedAtUtc = foldedInvited);
         }
 
         var foldedVotes = await dbContext.Votes

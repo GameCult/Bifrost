@@ -105,7 +105,7 @@ public static class OidcEndpoints
 
         // Chat is by invitation: a chat token goes only to an invited account or an Active member, and an account that is neither is not
         // sent on to agree to a notice. Read again at token and userinfo time by ChatRefusalAsync; a desk token asks no invite.
-        if (!IsDeskToken(principal) && !IsInvited(account))
+        if (!IsDeskToken(principal) && !await IsInvitedAsync(db, account, http.RequestAborted))
         {
             return Deny(Errors.AccessDenied, NotInvitedDescription);
         }
@@ -126,9 +126,10 @@ public static class OidcEndpoints
     // Only a token whose every scope is a desk scope skips the consent gate: a client that may hold chat scopes too cannot ride a desk scope past the receipt.
     private static bool IsDeskToken(ClaimsPrincipal? principal) => principal is not null && principal.GetScopes() is { Length: > 0 } scopes && scopes.All(DeskEndpoints.IsDeskScope);
 
-    /// <summary>Invited means a redeemed chat invite or an Active membership; derived here at token time, never copied to MAS or Synapse.</summary>
-    private static bool IsInvited(UserAccount account) =>
-        account.ChatInvitedAtUtc is not null || new CurrentBifrostActor(true, account).IsActiveMember;
+    /// <summary>Invited means a redeemed chat invite, an invite carried by an account merged into this one, or an Active membership; derived here at token time, never copied to MAS or Synapse.</summary>
+    private static async Task<bool> IsInvitedAsync(BifrostDbContext db, UserAccount account, CancellationToken cancellationToken) =>
+        account.ChatInvitedAtUtc is not null || new CurrentBifrostActor(true, account).IsActiveMember
+        || await AccountMergeLedger.CarriedInviteAsync(db, account.Id, cancellationToken) is not null;
 
     private static async Task<IResult> ExchangeAsync(HttpContext http, BifrostDbContext db)
     {
@@ -200,7 +201,7 @@ public static class OidcEndpoints
             return null;
         }
 
-        if (!IsInvited(account))
+        if (!await IsInvitedAsync(db, account, cancellationToken))
         {
             return NotInvitedDescription;
         }

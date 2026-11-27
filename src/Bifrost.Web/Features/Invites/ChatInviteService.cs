@@ -23,7 +23,7 @@ public sealed class ChatInviteService(BifrostDbContext db, AuditTrailService aud
     public static readonly TimeSpan CookieLifetime = TimeSpan.FromHours(1);
 
     /// <summary>The link an operator sends: the public base URL plus the invite path.</summary>
-    public string LinkFor(string token) => host.Value.PublicBaseUrl.TrimEnd('/') + "/invite/" + token;
+    public string LinkFor(string token) => host.Value.PublicBaseUrl.TrimEnd('/') + "/invite#" + token;
 
     public static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 

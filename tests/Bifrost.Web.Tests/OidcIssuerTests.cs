@@ -236,7 +236,7 @@ public sealed class OidcIssuerTests : IClassFixture<OidcWebApplicationFactory>
     {
         var token = await _factory.MintInviteAsync("first");
         var client = NewClient();
-        using (var opened = await client.GetAsync("/invite/" + token))
+        using (var opened = await client.PostAsync("/invite", new FormUrlEncodedContent(new Dictionary<string, string> { ["token"] = token })))
         {
             Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
             var cookie = Assert.Single(opened.Headers.GetValues("Set-Cookie"), x => x.StartsWith(Bifrost.Web.Features.Invites.ChatInviteService.CookieName + "=", StringComparison.Ordinal));
@@ -285,7 +285,7 @@ public sealed class OidcIssuerTests : IClassFixture<OidcWebApplicationFactory>
         foreach (var token in new[] { expired, revoked, "not-a-token" })
         {
             using var client = NewClient();
-            using var opened = await client.GetAsync("/invite/" + token);
+            using var opened = await client.PostAsync("/invite", new FormUrlEncodedContent(new Dictionary<string, string> { ["token"] = token }));
             Assert.Equal(HttpStatusCode.NotFound, opened.StatusCode);
             Assert.False(opened.Headers.Contains("Set-Cookie"));
             Assert.DoesNotContain("expire", await opened.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
@@ -299,7 +299,7 @@ public sealed class OidcIssuerTests : IClassFixture<OidcWebApplicationFactory>
         Assert.Null(await _factory.InvitedAtAsync(identity));
         Assert.Null((await _factory.InviteRowAsync(expired)).RedeemedAtUtc);
 
-        using var live = await NewClient().GetAsync("/invite/" + fresh);
+        using var live = await NewClient().PostAsync("/invite", new FormUrlEncodedContent(new Dictionary<string, string> { ["token"] = fresh }));
         Assert.Equal(HttpStatusCode.Redirect, live.StatusCode);
     }
 

@@ -375,13 +375,33 @@ app.MapPost("/github/webhooks", async (
     };
 }).AllowAnonymous();
 
-// A live invite sets a short cookie and goes to the sign-in chooser; anything else gets one page with no detail. The cookie is spent
-// by ChatInviteService.RedeemCarriedAsync after any sign-in.
-app.MapGet("/invite/{token}", async (string token, HttpContext httpContext, Bifrost.Web.Features.Invites.ChatInviteService invites, CancellationToken cancellationToken) =>
+// The invite link is /invite#<token>: the token sits in the fragment, which no browser sends, so it never reaches a request line,
+// an access log, an error log or a Referer. The page reads it and posts it (the body is not logged); a live invite sets a short cookie
+// and goes to the sign-in chooser, anything else gets one page with no detail. The cookie is spent by ChatInviteService.RedeemCarriedAsync after any sign-in.
+app.MapGet("/invite", (HttpContext httpContext) =>
 {
     httpContext.Response.Headers.CacheControl = "no-store";
     httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
-    if (!await invites.IsLiveAsync(token, cancellationToken))
+    return Results.Content(
+        """
+        <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Invite - Bifrost</title></head>
+        <body><main><h1>Opening your invite</h1>
+        <form id="f" method="post" action="/invite"><input type="hidden" name="token" id="t" /><noscript><p>This page needs JavaScript to open your invite.</p></noscript></form>
+        <script>
+        var h = location.hash.slice(1);
+        if (h) { history.replaceState(null, "", "/invite"); document.getElementById("t").value = h; document.getElementById("f").submit(); }
+        else { document.querySelector("h1").textContent = "This link is not valid"; }
+        </script></main></body></html>
+        """,
+        "text/html; charset=utf-8");
+}).AllowAnonymous();
+
+app.MapPost("/invite", async (HttpContext httpContext, Bifrost.Web.Features.Invites.ChatInviteService invites, CancellationToken cancellationToken) =>
+{
+    httpContext.Response.Headers.CacheControl = "no-store";
+    httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
+    var token = httpContext.Request.HasFormContentType ? (await httpContext.Request.ReadFormAsync(cancellationToken))["token"].ToString() : string.Empty;
+    if (token.Length is 0 or > 200 || !await invites.IsLiveAsync(token, cancellationToken))
     {
         return Results.Content(
             """
@@ -410,6 +430,20 @@ app.MapGet("/auth/sign-in", async (HttpContext httpContext, IOptions<GitHubOAuth
     if (!provider.Equals("github", StringComparison.OrdinalIgnoreCase))
     {
         httpContext.Response.Redirect($"/auth/heimdall/{Uri.EscapeDataString(provider)}?returnUrl={Uri.EscapeDataString(returnPath.Value)}");
+        return;
+    }
+
+    // GitHub sign-in spends no invite: its account is made by the per-request sync, and redeeming there would hook every request.
+    // A visitor carrying an invite is told which sign-ins redeem it, instead of being signed in and refused at chat.
+    if (httpContext.Request.Cookies.ContainsKey(Bifrost.Web.Features.Invites.ChatInviteService.CookieName))
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status409Conflict;
+        httpContext.Response.ContentType = "text/html; charset=utf-8";
+        await httpContext.Response.WriteAsync(
+            $"""
+            <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Sign in - Bifrost</title></head>
+            <body><main><h1>Use Discord, Patreon or Twitch to accept this invite</h1><p>GitHub sign-in cannot accept a chat invite. <a href="/auth/sign-in?returnUrl={Uri.EscapeDataString(returnPath.Value)}">Choose another sign-in</a>.</p></main></body></html>
+            """);
         return;
     }
 

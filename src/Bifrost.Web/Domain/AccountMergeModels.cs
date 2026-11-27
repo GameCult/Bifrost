@@ -20,8 +20,7 @@ public enum AccountMergeEntryKind
     ConceptAppraisal,
     Membership,
     Standing,
-    PatronSupportEvent,
-    ChatInvite
+    PatronSupportEvent
 }
 
 public enum AccountMergeEntryAction
