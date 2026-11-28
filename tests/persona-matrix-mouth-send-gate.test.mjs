@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import { createMouth, createRoomGate, movesRoom } from "../tools/persona-matrix-mouth.mjs";
 
 const HS = "gamecult.org";
+const ROOM2 = "!second-room-for-resend-tests";
 const ROOM = "!0pZn8mTZ0FdY5-G99iOuD7JWWlF3yA_5p20yO1C8WeA";
 const ALIAS = `#swarm:${HS}`;
 const captured = JSON.parse(readFileSync(resolve(import.meta.dirname, "fixtures", "persona-chat-v2", "messages-swarm-2026-11-03.json"), "utf8"));
@@ -26,7 +27,7 @@ const edit = synthetic("replace", t0 + 20, `@aqua:${HS}`, { msgtype: "m.text", b
 const notice = synthetic("notice", t0 + 30, `@root-watch:${HS}`, { msgtype: "m.notice", body: "sudo audit line" });
 
 // users: bearer token -> user id. events: the room's history, oldest first. hooks.delay(kind) -> ms to hold a GET /messages or a PUT.
-async function homeserver({ events = swarm, users, headStatus = 200, headHangs = false, delay = () => 0 } = {}) {
+async function homeserver({ events = swarm, users, headStatus = 200, headHangs = false, delay = () => 0, failPut = () => false } = {}) {
   const room = [...events];
   const seen = [];
   const sent = new Map();
@@ -41,9 +42,9 @@ async function homeserver({ events = swarm, users, headStatus = 200, headHangs =
       const record = { method: req.method, path, body: raw ? JSON.parse(raw) : null, who: users[bearer], query: url.searchParams };
       seen.push(record);
       if (path === "/account/whoami") return reply(200, { user_id: users[bearer] });
-      if (path === "/joined_rooms") return reply(200, { joined_rooms: [ROOM] });
+      if (path === "/joined_rooms") return reply(200, { joined_rooms: [ROOM, ROOM2] });
       if (path.includes("/account_data/m.direct")) return reply(404, { errcode: "M_NOT_FOUND", error: "Account data not found" });
-      if (path.startsWith("/directory/room/")) return reply(200, { room_id: ROOM, servers: [HS] });
+      if (path.startsWith("/directory/room/")) return reply(200, { room_id: path.includes("other") ? ROOM2 : ROOM, servers: [HS] });
       if (req.method === "GET" && path === `/rooms/${ROOM}/messages`) {
         if (headHangs) return; // never answers
         await new Promise(r => setTimeout(r, delay("get")));
@@ -55,6 +56,7 @@ async function homeserver({ events = swarm, users, headStatus = 200, headHangs =
       const put = path.match(/^\/rooms\/(.+)\/send\/m\.room\.message\/(.+)$/);
       if (req.method === "PUT" && put) {
         await new Promise(r => setTimeout(r, delay("put")));
+        if (failPut()) return reply(500, { errcode: "M_UNKNOWN", error: "Internal server error" });
         if (!sent.has(put[2])) {
           sent.set(put[2], `$sent-${sent.size + 1}`);
           room.push({ type: "m.room.message", event_id: sent.get(put[2]), sender: users[bearer], origin_server_ts: t0 + 1000 + sent.size, content: record.body });
@@ -223,3 +225,122 @@ test("a send queued at the gate re-checks the brake before its PUT: braked durin
     assert.deepEqual(hs.puts().map(p => p.body.body), ["line g1"], "the queued send never reaches the room");
   } finally { await hs.close(); }
 });
+
+// A resend (v3): the first try answered SendFailed or never arrived, and the room moved before the repeat. The mouth vouches for a
+// resend only for a request id it attempted itself, for that Persona and room, less than 25 minutes ago.
+const ALIAS2 = `#other:${HS}`;
+const MIN = 60_000;
+const T0 = 1_800_000_000_000;
+const current = () => basisOn(swarm.at(-1)); // nothing newer when the first try is made
+const someoneAnswers = hs => hs.room.push({ type: "m.room.message", event_id: "$after-first-try", sender: `@nibu:${HS}`, origin_server_ts: t0 + 5000, content: { msgtype: "m.text", body: "answered her line" } });
+const clock = { t: T0 };
+const timed = (hs, persona, token, extra = {}) => mouth(hs, persona, token, { rooms: [ALIAS, ALIAS2], now: () => clock.t, ...extra });
+const resend = (m, requestId, basis, roomAlias = ALIAS, persona = "eureka") => m.send({ requestId, persona, roomAlias, text: `line ${requestId}`, basis, resend: true });
+const unknown = r => assert.deepEqual([r.eventId, r.refusal, r.newer], [null, "ResendUnknown", []]);
+
+test("a resend of a remembered id whose first try posted returns the same event id, reads no head and posts nothing new", async () => {
+  clock.t = T0;
+  const slow = { ms: 250 };
+  const hs = await homeserver({ users: { tok: EUREKA }, delay: kind => (kind === "put" ? slow.ms : 0) });
+  try {
+    const m = timed(hs, "eureka", "tok", { sendTimeoutMs: 80 });
+    const first = await send(m, "r20", current());
+    assert.deepEqual([first.eventId, first.refusal], [null, "SendFailed"], "the mouth gave up after its timeout");
+    await new Promise(r => setTimeout(r, 400)); // the homeserver persisted it anyway
+    assert.equal(hs.room.filter(e => e.event_id.startsWith("$sent")).length, 1);
+    someoneAnswers(hs);
+    slow.ms = 0; clock.t += 10 * MIN;
+    const heads = hs.heads().length;
+    const second = await resend(m, "r20", current());
+    assert.deepEqual([second.eventId, second.refusal, second.newer], ["$sent-1", null, []]);
+    assert.equal(hs.heads().length, heads, "a resend reads no head");
+    assert.equal(hs.puts().at(-1).path.endsWith("/r20"), true, "under the same txn id");
+    assert.equal(hs.room.filter(e => e.event_id.startsWith("$sent")).length, 1, "nothing new in the room");
+  } finally { await hs.close(); }
+});
+
+test("a resend of a remembered id whose first try never posted posts once, though the room moved", async () => {
+  clock.t = T0;
+  const down = { on: true };
+  const hs = await homeserver({ users: { tok: EUREKA }, failPut: () => down.on });
+  try {
+    const m = timed(hs, "eureka", "tok");
+    assert.equal((await send(m, "r21", current())).refusal, "SendFailed", "the homeserver errored: nothing posted");
+    assert.equal(hs.room.filter(e => e.event_id.startsWith("$sent")).length, 0);
+    someoneAnswers(hs);
+    down.on = false; clock.t += 5 * MIN;
+    const receipt = await resend(m, "r21", current());
+    assert.deepEqual([receipt.eventId, receipt.refusal], ["$sent-1", null]);
+    assert.equal(hs.room.filter(e => e.event_id.startsWith("$sent")).length, 1, "posted once");
+    assert.equal(hs.heads().length, 1, "only the first try read a head");
+  } finally { await hs.close(); }
+});
+
+test("a resend of an id the mouth never attempted is ResendUnknown and posts nothing", async () => {
+  const hs = await homeserver({ users: { tok: EUREKA } });
+  try {
+    unknown(await resend(timed(hs, "eureka", "tok"), "r22", current()));
+    assert.equal(hs.puts().length, 0);
+  } finally { await hs.close(); }
+});
+
+test("a resend 26 minutes after the first attempt is ResendUnknown; at 24 minutes it is honoured", async () => {
+  clock.t = T0;
+  const hs = await homeserver({ users: { tok: EUREKA } });
+  try {
+    const m = timed(hs, "eureka", "tok");
+    await send(m, "r23", current());
+    clock.t += 24 * MIN;
+    assert.equal((await resend(m, "r23", current())).eventId, "$sent-1");
+    clock.t += 2 * MIN; // 26 minutes after the first attempt: a repeat does not renew the window
+    unknown(await resend(m, "r23", current()));
+    assert.equal(hs.puts().length, 2, "the first try and the honoured resend; the late one posts nothing");
+  } finally { await hs.close(); }
+});
+
+test("a resend from another Persona or for another room is ResendUnknown and posts nothing", async () => {
+  clock.t = T0;
+  const hs = await homeserver({ users: { tok: EUREKA, tok2: `@aqua:${HS}` } });
+  try {
+    const eureka = timed(hs, "eureka", "tok");
+    await send(eureka, "r24", current());
+    const puts = hs.puts().length;
+    unknown(await resend(timed(hs, "aqua", "tok2"), "r24", current(), ALIAS, "aqua"));
+    unknown(await resend(eureka, "r24", current(), ALIAS2));
+    assert.equal(hs.puts().length, puts);
+  } finally { await hs.close(); }
+});
+
+test("a non-resend retry under the same request id is still refused RoomMoved when the room moved", async () => {
+  const hs = await homeserver({ users: { tok: EUREKA } });
+  try {
+    const m = timed(hs, "eureka", "tok");
+    await send(m, "r25", current());
+    someoneAnswers(hs);
+    const receipt = await send(m, "r25", current());
+    assert.deepEqual([receipt.refusal, receipt.eventId, receipt.newer], ["RoomMoved", null, ["$after-first-try"]]);
+    assert.equal(hs.puts().length, 1);
+  } finally { await hs.close(); }
+});
+
+test("a resend still answers PersonaMismatch, UnknownRoom and Brake as any send", async () => {
+  const hs = await homeserver({ users: { tok: EUREKA } });
+  try {
+    const m = timed(hs, "eureka", "tok");
+    await send(m, "r26", current());
+    assert.equal((await resend(m, "r26", undefined, ALIAS, "aqua")).refusal, "PersonaMismatch");
+    assert.equal((await resend(m, "r26", undefined, `#nowhere:${HS}`)).refusal, "UnknownRoom");
+    assert.equal((await resend(timed(hs, "eureka", "tok", { brake: async () => false }), "r26")).refusal, "Brake");
+    assert.equal(hs.puts().length, 1);
+  } finally { await hs.close(); }
+});
+
+test("the attempt record is bounded: the oldest id is forgotten, never a newer one", async () => {
+  const hs = await homeserver({ users: { tok: EUREKA } });
+  try {
+    const m = timed(hs, "eureka", "tok");
+    for (let i = 0; i < 501; i++) await m.send({ requestId: `b${i}`, persona: "eureka", roomAlias: ALIAS, text: "x" });
+    unknown(await resend(m, "b0", undefined));
+    assert.equal((await resend(m, "b500", undefined)).refusal, null);
+  } finally { await hs.close(); }
+}, { timeout: 60000 });

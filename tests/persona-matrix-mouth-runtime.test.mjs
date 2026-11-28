@@ -370,6 +370,8 @@ const v2Samples = {
   "gamecult.persona.chat_send_request.v2.nil-basis": { tuple: v2Request(null), parse: docs.parseSendRequestV2 },
   "gamecult.persona.chat_send_request.v2.seen-and-since": { tuple: v2Request({ seenEventId: "$seen", sinceUnixMs: 1793698425998 }), parse: docs.parseSendRequestV2 },
   "gamecult.persona.chat_send_request.v2.since-only": { tuple: v2Request({ seenEventId: null, sinceUnixMs: 1793698425998 }), parse: docs.parseSendRequestV2 },
+  "gamecult.persona.chat_send_request.v3.resend": { tuple: docs.sendRequestV3Tuple({ requestId: "req-1", persona: "eureka", roomAlias: "#swarm:gamecult.org", text: "hi", basis: { seenEventId: "$seen", sinceUnixMs: 1793698425998 }, resend: true }), parse: docs.parseSendRequestV3 },
+  "gamecult.persona.chat_send_request.v3.first-try": { tuple: docs.sendRequestV3Tuple({ requestId: "req-1", persona: "eureka", roomAlias: "#swarm:gamecult.org", text: "hi", basis: null }), parse: docs.parseSendRequestV3 },
   "gamecult.persona.chat_send_receipt.v2.sent": { tuple: docs.sendReceiptV2Tuple({ requestId: "req-1", eventId: "$sent" }), parse: docs.parseSendReceiptV2 },
   "gamecult.persona.chat_send_receipt.v2.room-moved": { tuple: docs.sendReceiptV2Tuple({ requestId: "req-1", refusal: "RoomMoved", newer: ["$a", "$b"] }), parse: docs.parseSendReceiptV2 },
 };
@@ -387,6 +389,8 @@ test("RoomMoved is v2 only, and the v2 documents are strict about arity and newe
   assert.throws(() => docs.sendReceiptTuple({ requestId: "r", refusal: "RoomMoved" }), /unknown refusal/, "the v1 receipt cannot carry RoomMoved");
   assert.throws(() => docs.parseSendReceipt(["r", null, "RoomMoved"]), /unknown refusal/);
   assert.throws(() => docs.refusalTuple({ persona: "p", refusal: "RoomMoved" }));
+  assert.deepEqual(docs.parseSendReceiptV2(docs.sendReceiptV2Tuple({ requestId: "r", refusal: "ResendUnknown" })), { requestId: "r", eventId: null, refusal: "ResendUnknown", newer: [] });
+  assert.throws(() => docs.sendReceiptTuple({ requestId: "r", refusal: "ResendUnknown" }), /unknown refusal/, "v2 only, like RoomMoved");
   assert.throws(() => docs.sendReceiptV2Tuple({ requestId: "r", refusal: "RoomMoved" }), /newer/, "RoomMoved names what moved the room");
   assert.throws(() => docs.sendReceiptV2Tuple({ requestId: "r", eventId: "$e", newer: ["$x"] }), /newer/, "a sent receipt names nothing");
   assert.throws(() => docs.sendReceiptV2Tuple({ requestId: "r", refusal: "RoomMoved", newer: Array.from({ length: 51 }, (_, i) => `$${i}`) }), /50/);
@@ -394,6 +398,9 @@ test("RoomMoved is v2 only, and the v2 documents are strict about arity and newe
   assert.throws(() => docs.parseSendRequest(v2Request(null)), /4-field/, "a v2 tuple is not a v1 request");
   assert.throws(() => docs.parseSendRequestV2(["r", "eureka", "#a:b", "x", [null]]), /2-field/);
   assert.throws(() => docs.parseSendRequestV2(["r", "eureka", "#a:b", "x", [null, -1]]));
+  assert.throws(() => docs.parseSendRequestV3(v2Request(null)), /6-field/, "a v2 tuple is not a v3 request");
+  assert.throws(() => docs.parseSendRequestV3([...v2Request(null), "yes"]), /resend must be a boolean/);
+  assert.throws(() => docs.sendRequestV3Tuple({ requestId: "r", persona: "eureka", roomAlias: "#a:b", text: "x", resend: 1 }), /boolean/);
 });
 
 test("the RUDP endpoint answers a v1 send with the three-field receipt and a v2 send with the four-field one", async () => {
@@ -427,8 +434,13 @@ test("the RUDP endpoint answers a v1 send with the three-field receipt and a v2 
     assert.equal(document.schemaId, docs.kinds.sendReceiptV2);
     assert.deepEqual(docs.parseSendReceiptV2(msgpack.decode(document.payload)), { requestId: "v2", eventId: null, refusal: "RoomMoved", newer: ["$a"] });
     assert.deepEqual(seen.map(r => r.basis), [undefined, { seenEventId: "$s", sinceUnixMs: 5 }], "v1 reaches the mouth with no basis, v2 with hers");
-    put(docs.kinds.sendRequestV2, "v2-ghost", docs.sendRequestV2Tuple({ requestId: "v2-ghost", persona: "ghost", roomAlias: "#swarm:gamecult.org", text: "x" }));
+    assert.deepEqual(seen.map(r => r.resend), [undefined, undefined]);
+    put(docs.kinds.sendRequestV3, "v3", docs.sendRequestV3Tuple({ requestId: "v3", persona: "eureka", roomAlias: "#swarm:gamecult.org", text: "again", basis: { seenEventId: "$s", sinceUnixMs: 5 }, resend: true }));
     document = await reply(3);
+    assert.equal(document.schemaId, docs.kinds.sendReceiptV2, "a v3 send is answered with the v2 receipt");
+    assert.equal(seen.at(-1).resend, true, "the flag reaches the mouth");
+    put(docs.kinds.sendRequestV2, "v2-ghost", docs.sendRequestV2Tuple({ requestId: "v2-ghost", persona: "ghost", roomAlias: "#swarm:gamecult.org", text: "x" }));
+    document = await reply(4);
     assert.deepEqual(docs.parseSendReceiptV2(msgpack.decode(document.payload)), { requestId: "v2-ghost", eventId: null, refusal: "UnknownPersona", newer: [] });
   } finally {
     server.close();
