@@ -22,6 +22,9 @@
 // newest room event she saw): inside the room gate, one step per room across every Persona, the mouth
 // reads the room's head from Matrix and answers RoomMoved, naming the messages that moved it, instead
 // of the PUT. A v1 send, and a v2 send with no basis, are not checked; both still pass through the gate.
+// A v3 send may say resend: a repeat of an earlier send by the same caller under the same request_id. It skips the basis check
+// (her decision was made against the original basis) and PUTs under the same txnId; Synapse dedupes the txnId and returns the
+// original event id if the first try posted, and a new one if it did not.
 //
 // Follow (CHAT_FOLLOW=1, default off; docs/bridge.md "Follow"): her own send in a public room (not a DM, not encrypted, not bridged) anchors the room
 // for 10 minutes; those who spoke there in the 10 minutes before it, and whoever it tagged or replied to, get basis "follow" on their later messages
@@ -735,7 +738,7 @@ export function createMouth({
     return moved.reverse();
   }
 
-  async function send({ requestId, persona: asked, roomAlias, text, basis }) {
+  async function send({ requestId, persona: asked, roomAlias, text, basis, resend = false }) {
     const refuse = (refusal, newer = []) => ({ requestId, eventId: null, refusal, newer });
     if (asked !== persona) return refuse("PersonaMismatch");
     if (!(await released())) return refuse("Brake");
@@ -745,7 +748,7 @@ export function createMouth({
       const roomId = speakableRoomId(roomAlias);
       if (!roomId) return refuse("UnknownRoom");
       const result = await gate.run(roomId, async () => {
-        if (basis) {
+        if (basis && !resend) {
           const newer = await newerThan(roomId, basis);
           if (newer.length > 0) return refuse("RoomMoved", newer);
         }
@@ -1100,7 +1103,7 @@ export async function startChatEndpoint({ mouths, runtime, port, connectionKey, 
   const respond = (peer, persona, kind, recordKey, tuple) => server.send(peer, "schema", msgpack.encode(cultnet.encodeCultNetMessageForWire(
     docs.envelope({ kind, recordKey, payload: msgpack.encode(tuple), sourceRuntimeId: runtimeId, sourceAgentId: persona, sourceRole: "bifrost-persona-matrix-mouth" }), "cultnet.schema.v0")));
   const refuseUnknown = (peer, persona) => respond(peer, persona, docs.kinds.refusal, persona, docs.refusalTuple({ persona, refusal: "UnknownPersona" }));
-  const served = [docs.kinds.pendingRequest, docs.kinds.pendingRequestV3, ...(replyLink ? [docs.kinds.pendingRequestV4] : []), docs.kinds.ack, docs.kinds.read, docs.kinds.sendRequest, docs.kinds.sendRequestV2, docs.kinds.openDirectRequest, ...(fetchEnabled ? [docs.kinds.fetchRequest] : [])];
+  const served = [docs.kinds.pendingRequest, docs.kinds.pendingRequestV3, ...(replyLink ? [docs.kinds.pendingRequestV4] : []), docs.kinds.ack, docs.kinds.read, docs.kinds.sendRequest, docs.kinds.sendRequestV2, docs.kinds.sendRequestV3, docs.kinds.openDirectRequest, ...(fetchEnabled ? [docs.kinds.fetchRequest] : [])];
   const handle = async ({ peer, channelId, payload }) => {
     try {
       if (channelId !== "schema") throw new Error("chat request arrived on a foreign channel");
@@ -1141,8 +1144,9 @@ export async function startChatEndpoint({ mouths, runtime, port, connectionKey, 
         if (!mouth) return refuseUnknown(peer, request.persona);
         mouth.read(request).catch(error => log(`read report failed: ${error?.message ?? error}`)); // the peer's next request does not wait on Matrix
       } else {
-        const v2 = document.schemaId === docs.kinds.sendRequestV2;
-        const request = v2 ? docs.parseSendRequestV2(tuple) : docs.parseSendRequest(tuple);
+        const v3 = document.schemaId === docs.kinds.sendRequestV3;
+        const v2 = v3 || document.schemaId === docs.kinds.sendRequestV2; // v3 is answered with the v2 receipt
+        const request = v3 ? docs.parseSendRequestV3(tuple) : v2 ? docs.parseSendRequestV2(tuple) : docs.parseSendRequest(tuple);
         const mouth = mouths.get(request.persona);
         const receipt = mouth ? await mouth.send(request) : { requestId: request.requestId, eventId: null, refusal: "UnknownPersona", newer: [] };
         if (v2) respond(peer, request.persona, docs.kinds.sendReceiptV2, receipt.requestId, docs.sendReceiptV2Tuple(receipt));

@@ -18,6 +18,7 @@ export const kinds = Object.freeze({
   sendRequest: "gamecult.persona.chat_send_request.v1",
   sendReceipt: "gamecult.persona.chat_send_receipt.v1",
   sendRequestV2: "gamecult.persona.chat_send_request.v2",
+  sendRequestV3: "gamecult.persona.chat_send_request.v3", // the v2 tuple plus resend; answered with the v2 receipt
   sendReceiptV2: "gamecult.persona.chat_send_receipt.v2",
   refusal: "gamecult.persona.chat_refusal.v1",
   openDirectRequest: "gamecult.persona.chat_open_direct_request.v1",
@@ -127,6 +128,18 @@ export function parseSendRequestV2(t) {
     parsed = { seenEventId: seen === null ? null : text(seen, "seen_event_id"), sinceUnixMs: seq(since, "since_unix_ms") };
   }
   return { requestId: text(requestId, "request_id"), persona: text(persona, "persona"), roomAlias: text(roomAlias, "room_alias"), text: body, basis: parsed };
+}
+
+// v3: the v2 send plus `resend`, true when this repeats an earlier send by the same caller under the same request_id.
+// A resend is not checked against the basis (the decision was made against the original); the homeserver's answer is the receipt.
+export function sendRequestV3Tuple({ resend = false, ...request }) {
+  if (typeof resend !== "boolean") throw new Error("chat_send_request_v3 resend must be a boolean");
+  return [...sendRequestV2Tuple(request), resend];
+}
+export function parseSendRequestV3(t) {
+  const fields = tuple(t, 6, "chat_send_request_v3");
+  if (typeof fields[5] !== "boolean") throw new Error("chat_send_request_v3 resend must be a boolean");
+  return { ...parseSendRequestV2(fields.slice(0, 5)), resend: fields[5] };
 }
 
 // `newer` is the ids of the messages that moved the room, oldest first: non-empty exactly when the refusal is RoomMoved.

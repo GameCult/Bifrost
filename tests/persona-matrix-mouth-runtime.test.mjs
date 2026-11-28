@@ -370,6 +370,8 @@ const v2Samples = {
   "gamecult.persona.chat_send_request.v2.nil-basis": { tuple: v2Request(null), parse: docs.parseSendRequestV2 },
   "gamecult.persona.chat_send_request.v2.seen-and-since": { tuple: v2Request({ seenEventId: "$seen", sinceUnixMs: 1793698425998 }), parse: docs.parseSendRequestV2 },
   "gamecult.persona.chat_send_request.v2.since-only": { tuple: v2Request({ seenEventId: null, sinceUnixMs: 1793698425998 }), parse: docs.parseSendRequestV2 },
+  "gamecult.persona.chat_send_request.v3.resend": { tuple: docs.sendRequestV3Tuple({ requestId: "req-1", persona: "eureka", roomAlias: "#swarm:gamecult.org", text: "hi", basis: { seenEventId: "$seen", sinceUnixMs: 1793698425998 }, resend: true }), parse: docs.parseSendRequestV3 },
+  "gamecult.persona.chat_send_request.v3.first-try": { tuple: docs.sendRequestV3Tuple({ requestId: "req-1", persona: "eureka", roomAlias: "#swarm:gamecult.org", text: "hi", basis: null }), parse: docs.parseSendRequestV3 },
   "gamecult.persona.chat_send_receipt.v2.sent": { tuple: docs.sendReceiptV2Tuple({ requestId: "req-1", eventId: "$sent" }), parse: docs.parseSendReceiptV2 },
   "gamecult.persona.chat_send_receipt.v2.room-moved": { tuple: docs.sendReceiptV2Tuple({ requestId: "req-1", refusal: "RoomMoved", newer: ["$a", "$b"] }), parse: docs.parseSendReceiptV2 },
 };
@@ -394,6 +396,9 @@ test("RoomMoved is v2 only, and the v2 documents are strict about arity and newe
   assert.throws(() => docs.parseSendRequest(v2Request(null)), /4-field/, "a v2 tuple is not a v1 request");
   assert.throws(() => docs.parseSendRequestV2(["r", "eureka", "#a:b", "x", [null]]), /2-field/);
   assert.throws(() => docs.parseSendRequestV2(["r", "eureka", "#a:b", "x", [null, -1]]));
+  assert.throws(() => docs.parseSendRequestV3(v2Request(null)), /6-field/, "a v2 tuple is not a v3 request");
+  assert.throws(() => docs.parseSendRequestV3([...v2Request(null), "yes"]), /resend must be a boolean/);
+  assert.throws(() => docs.sendRequestV3Tuple({ requestId: "r", persona: "eureka", roomAlias: "#a:b", text: "x", resend: 1 }), /boolean/);
 });
 
 test("the RUDP endpoint answers a v1 send with the three-field receipt and a v2 send with the four-field one", async () => {
