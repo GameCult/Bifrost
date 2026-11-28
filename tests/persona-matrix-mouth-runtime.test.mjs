@@ -432,8 +432,13 @@ test("the RUDP endpoint answers a v1 send with the three-field receipt and a v2 
     assert.equal(document.schemaId, docs.kinds.sendReceiptV2);
     assert.deepEqual(docs.parseSendReceiptV2(msgpack.decode(document.payload)), { requestId: "v2", eventId: null, refusal: "RoomMoved", newer: ["$a"] });
     assert.deepEqual(seen.map(r => r.basis), [undefined, { seenEventId: "$s", sinceUnixMs: 5 }], "v1 reaches the mouth with no basis, v2 with hers");
-    put(docs.kinds.sendRequestV2, "v2-ghost", docs.sendRequestV2Tuple({ requestId: "v2-ghost", persona: "ghost", roomAlias: "#swarm:gamecult.org", text: "x" }));
+    assert.deepEqual(seen.map(r => r.resend), [undefined, undefined]);
+    put(docs.kinds.sendRequestV3, "v3", docs.sendRequestV3Tuple({ requestId: "v3", persona: "eureka", roomAlias: "#swarm:gamecult.org", text: "again", basis: { seenEventId: "$s", sinceUnixMs: 5 }, resend: true }));
     document = await reply(3);
+    assert.equal(document.schemaId, docs.kinds.sendReceiptV2, "a v3 send is answered with the v2 receipt");
+    assert.equal(seen.at(-1).resend, true, "the flag reaches the mouth");
+    put(docs.kinds.sendRequestV2, "v2-ghost", docs.sendRequestV2Tuple({ requestId: "v2-ghost", persona: "ghost", roomAlias: "#swarm:gamecult.org", text: "x" }));
+    document = await reply(4);
     assert.deepEqual(docs.parseSendReceiptV2(msgpack.decode(document.payload)), { requestId: "v2-ghost", eventId: null, refusal: "UnknownPersona", newer: [] });
   } finally {
     server.close();
