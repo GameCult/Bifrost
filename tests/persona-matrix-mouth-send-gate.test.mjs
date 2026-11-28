@@ -27,7 +27,7 @@ const edit = synthetic("replace", t0 + 20, `@aqua:${HS}`, { msgtype: "m.text", b
 const notice = synthetic("notice", t0 + 30, `@root-watch:${HS}`, { msgtype: "m.notice", body: "sudo audit line" });
 
 // users: bearer token -> user id. events: the room's history, oldest first. hooks.delay(kind) -> ms to hold a GET /messages or a PUT.
-async function homeserver({ events = swarm, users, headStatus = 200, headHangs = false, delay = () => 0, failPut = () => false } = {}) {
+async function homeserver({ events = swarm, users, headStatus = 200, headHangs = false, delay = () => 0, failPut = () => false, whoamiStatus = 200 } = {}) {
   const room = [...events];
   const seen = [];
   const sent = new Map();
@@ -41,7 +41,7 @@ async function homeserver({ events = swarm, users, headStatus = 200, headHangs =
       const reply = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
       const record = { method: req.method, path, body: raw ? JSON.parse(raw) : null, who: users[bearer], query: url.searchParams };
       seen.push(record);
-      if (path === "/account/whoami") return reply(200, { user_id: users[bearer] });
+      if (path === "/account/whoami") return whoamiStatus !== 200 ? reply(whoamiStatus, { errcode: "M_UNKNOWN", error: "Internal server error" }) : reply(200, { user_id: users[bearer] });
       if (path === "/joined_rooms") return reply(200, { joined_rooms: [ROOM, ROOM2] });
       if (path.includes("/account_data/m.direct")) return reply(404, { errcode: "M_NOT_FOUND", error: "Account data not found" });
       if (path.startsWith("/directory/room/")) return reply(200, { room_id: path.includes("other") ? ROOM2 : ROOM, servers: [HS] });
@@ -140,13 +140,13 @@ test("no seen event: the since floor decides; a seen event outside the page: the
   } finally { await hs.close(); }
 });
 
-test("a failed head read makes no PUT and answers SendFailed; so does a head read that hangs", async () => {
+test("a failed head read makes no PUT and answers NotSent; so does a head read that hangs", async () => {
   for (const mode of [{ headStatus: 500 }, { headHangs: true }]) {
     const hs = await homeserver({ users: { tok: EUREKA }, ...mode });
     const logs = [];
     try {
       const receipt = await send(mouth(hs, "eureka", "tok", { sendTimeoutMs: 80, log: l => logs.push(l) }), "r7", basisOn(question));
-      assert.deepEqual([receipt.eventId, receipt.refusal, receipt.newer], [null, "SendFailed", []], JSON.stringify(mode));
+      assert.deepEqual([receipt.eventId, receipt.refusal, receipt.newer], [null, "NotSent", []], JSON.stringify(mode));
       assert.equal(hs.puts().length, 0, "the guarantee does not fail open");
     } finally { await hs.close(); }
   }
@@ -344,3 +344,56 @@ test("the attempt record is bounded: the oldest id is forgotten, never a newer o
     assert.equal((await resend(m, "b500", undefined)).refusal, null);
   } finally { await hs.close(); }
 }, { timeout: 60000 });
+
+// NotSent: the mouth failed before any PUT. Nothing is remembered, so a resend of that id is ResendUnknown and the caller sends it as a first send.
+test("a failure before the PUT answers NotSent, records no attempt, and the id then goes out as a first send", async () => {
+  for (const mode of [{ headStatus: 500 }, { headHangs: true }, { whoamiStatus: 500 }]) {
+    clock.t = T0;
+    const down = { ...mode };
+    const hs = await homeserver({ users: { tok: EUREKA }, ...down });
+    try {
+      const m = timed(hs, "eureka", "tok", { sendTimeoutMs: 80 });
+      const first = await send(m, "r30", current());
+      assert.deepEqual([first.eventId, first.refusal, first.newer], [null, "NotSent", []], JSON.stringify(mode));
+      assert.equal(hs.puts().length, 0, JSON.stringify(mode));
+      if (!mode.whoamiStatus) unknown(await resend(m, "r30", current())); // no PUT was attempted, so there is nothing to vouch for (a resend with the join down fails first, SendFailed)
+      assert.equal(hs.puts().length, 0);
+    } finally { await hs.close(); }
+  }
+  const hs = await homeserver({ users: { tok: EUREKA } });
+  try {
+    const receipt = await send(timed(hs, "eureka", "tok"), "r30", current());
+    assert.deepEqual([receipt.eventId, receipt.refusal], ["$sent-1", null], "the same id as a first send posts");
+  } finally { await hs.close(); }
+});
+
+test("a timed-out PUT answers SendFailed with the attempt recorded; a resend that fails before its PUT is SendFailed too", async () => {
+  clock.t = T0;
+  const hs = await homeserver({ users: { tok: EUREKA }, failPut: () => true });
+  try {
+    const m = timed(hs, "eureka", "tok", { sendTimeoutMs: 80 });
+    const first = await send(m, "r31", current());
+    assert.deepEqual([first.eventId, first.refusal], [null, "SendFailed"]);
+    assert.equal(hs.puts().length, 1, "a PUT was attempted");
+    const again = await resend(m, "r31", current());
+    assert.equal(again.refusal, "SendFailed", "vouched: the PUT is attempted again");
+    assert.equal(hs.puts().length, 2);
+  } finally { await hs.close(); }
+});
+
+test("a resend that fails before its PUT is SendFailed, not NotSent: the earlier try may have posted", async () => {
+  clock.t = T0;
+  const hs = await homeserver({ users: { tok: EUREKA }, headStatus: 500 });
+  try {
+    const m = timed(hs, "eureka", "tok", { sendTimeoutMs: 80 });
+    const first = await m.send({ requestId: "r32", persona: "eureka", roomAlias: ALIAS, text: "x", basis: current(), resend: true });
+    assert.equal(first.refusal, "ResendUnknown", "a resend skips the head read, so only the vouch can refuse it");
+  } finally { await hs.close(); }
+  const down = await homeserver({ users: { tok: EUREKA }, whoamiStatus: 500 });
+  try {
+    const m = timed(down, "eureka", "tok", { sendTimeoutMs: 80 });
+    const receipt = await resend(m, "r32", current());
+    assert.deepEqual([receipt.eventId, receipt.refusal], [null, "SendFailed"], "the join failed before the PUT, and the earlier try it repeats is unknown");
+    assert.equal(down.puts().length, 0);
+  } finally { await down.close(); }
+});

@@ -27,6 +27,9 @@
 // original event id if the first try posted, and a new one if it did not. The mouth honours resend only for a request id it attempted
 // itself, for the same Persona and room, less than RESEND_WINDOW_MS ago (inside Synapse's 30 minute txn dedupe); any other resend
 // (forgotten, too old, lost in a restart, another room) is answered ResendUnknown and posts nothing. The record is memory only, bounded.
+// A failure before the PUT (start or room join, the room-head read) is answered NotSent: nothing posted and no PUT attempted, so the id is not
+// remembered and the caller sends it again as a first send. SendFailed means a PUT was attempted and its outcome is unknown. A resend that fails
+// before its PUT is SendFailed: the earlier try it repeats may have posted.
 //
 // Follow (CHAT_FOLLOW=1, default off; docs/bridge.md "Follow"): her own send in a public room (not a DM, not encrypted, not bridged) anchors the room
 // for 10 minutes; those who spoke there in the 10 minutes before it, and whoever it tagged or replied to, get basis "follow" on their later messages
@@ -760,6 +763,7 @@ export function createMouth({
     if (asked !== persona) return refuse("PersonaMismatch");
     if (!(await released())) return refuse("Brake");
     if (typeof text !== "string" || text.trim() === "") return refuse("EmptyText");
+    let putAttempted = false; // set the moment before this call's PUT; a failure after it is SendFailed, one before it NotSent
     try {
       if (!started || unjoined()) await start();
       const roomId = speakableRoomId(roomAlias);
@@ -772,6 +776,7 @@ export function createMouth({
         }
         if (!(await released())) return refuse("Brake"); // a brake placed during the gate wait or the head read stops this send
         remember(requestId, roomId);
+        putAttempted = true;
         const sent = await matrix("PUT", `/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(requestId)}`, { msgtype: "m.text", body: text }, API, AbortSignal.timeout(sendTimeoutMs));
         return { requestId, eventId: sent.event_id, refusal: null, newer: [] };
       });
@@ -781,8 +786,9 @@ export function createMouth({
       }
       return result;
     } catch (error) {
-      say(`send failed: ${error.message}`);
-      return refuse("SendFailed");
+      say(`send failed${putAttempted ? "" : " before any PUT"}: ${error.message}`);
+      // NotSent: this call attempted no PUT, so it posted nothing, and no earlier try can have (a resend has one: its outcome stays unknown).
+      return refuse(putAttempted || resend ? "SendFailed" : "NotSent");
     }
   }
 
@@ -1168,6 +1174,7 @@ export async function startChatEndpoint({ mouths, runtime, port, connectionKey, 
         const request = v3 ? docs.parseSendRequestV3(tuple) : v2 ? docs.parseSendRequestV2(tuple) : docs.parseSendRequest(tuple);
         const mouth = mouths.get(request.persona);
         const receipt = mouth ? await mouth.send(request) : { requestId: request.requestId, eventId: null, refusal: "UnknownPersona", newer: [] };
+        if (!v2 && receipt.refusal === "NotSent") receipt.refusal = "SendFailed"; // the v1 receipt has no word for it; SendFailed is the safe reading
         if (v2) respond(peer, request.persona, docs.kinds.sendReceiptV2, receipt.requestId, docs.sendReceiptV2Tuple(receipt));
         else respond(peer, request.persona, docs.kinds.sendReceipt, receipt.requestId, docs.sendReceiptTuple(receipt));
       }
