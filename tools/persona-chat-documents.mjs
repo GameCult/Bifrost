@@ -29,8 +29,9 @@ export const kinds = Object.freeze({
 
 export const refusals = Object.freeze(["Brake", "PersonaMismatch", "UnknownRoom", "EmptyText", "SendFailed", "UnknownPersona"]);
 
-// RoomMoved exists only in the v2 receipt: the v1 tuple, a v1 parse and the typed refusal document do not know it.
-export const refusalsV2 = Object.freeze([...refusals, "RoomMoved"]);
+// RoomMoved and ResendUnknown exist only in the v2 receipt: the v1 tuple, a v1 parse and the typed refusal document do not know it.
+// ResendUnknown too: a resend the mouth cannot vouch for (it does not remember the request id for that Persona and room, or it is older than the resend window); nothing was posted.
+export const refusalsV2 = Object.freeze([...refusals, "RoomMoved", "ResendUnknown"]);
 
 // The typed refusal document also answers a request of a kind this mouth does not serve (no Persona is known then).
 const refusalDocument = Object.freeze([...refusals, "UnknownKind"]);
