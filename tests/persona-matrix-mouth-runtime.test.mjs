@@ -391,6 +391,8 @@ test("RoomMoved is v2 only, and the v2 documents are strict about arity and newe
   assert.throws(() => docs.refusalTuple({ persona: "p", refusal: "RoomMoved" }));
   assert.deepEqual(docs.parseSendReceiptV2(docs.sendReceiptV2Tuple({ requestId: "r", refusal: "ResendUnknown" })), { requestId: "r", eventId: null, refusal: "ResendUnknown", newer: [] });
   assert.throws(() => docs.sendReceiptTuple({ requestId: "r", refusal: "ResendUnknown" }), /unknown refusal/, "v2 only, like RoomMoved");
+  assert.deepEqual(docs.parseSendReceiptV2(docs.sendReceiptV2Tuple({ requestId: "r", refusal: "NotSent" })), { requestId: "r", eventId: null, refusal: "NotSent", newer: [] });
+  assert.throws(() => docs.sendReceiptTuple({ requestId: "r", refusal: "NotSent" }), /unknown refusal/, "v2 only; the mouth answers a v1 caller SendFailed");
   assert.throws(() => docs.sendReceiptV2Tuple({ requestId: "r", refusal: "RoomMoved" }), /newer/, "RoomMoved names what moved the room");
   assert.throws(() => docs.sendReceiptV2Tuple({ requestId: "r", eventId: "$e", newer: ["$x"] }), /newer/, "a sent receipt names nothing");
   assert.throws(() => docs.sendReceiptV2Tuple({ requestId: "r", refusal: "RoomMoved", newer: Array.from({ length: 51 }, (_, i) => `$${i}`) }), /50/);
