@@ -20,6 +20,12 @@
                 <code>GitHubOAuth:ClientSecret</code> before using sign-in.
             </div>
         }
+        else if (Model.Auth == "identity-not-linked")
+        {
+            <div class="callout warning">
+                No Bifrost account holds that Google login. Sign in another way, then link Google from your linked accounts, or open an invite link first.
+            </div>
+        }
         else if (Model.Auth == "heimdall-error")
         {
             <div class="callout warning">

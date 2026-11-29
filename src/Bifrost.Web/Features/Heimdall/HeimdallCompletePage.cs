@@ -35,6 +35,11 @@ public static class HeimdallCompletePage
                 history.replaceState(null, "", location.pathname + location.search);
                 // A provider other than Google attaches in Heimdall's callback, which refuses an identity another account
                 // holds. Only this one refusal is carried on, as a fixed result the page words itself; nothing from the fragment is shown.
+                // A sign-in with Google for a login no account holds is refused unless an invite came with it: say so on the home page.
+                if (failed && attempt && fragment.get("heimdall_error") === "identity_not_linked") {
+                  location.replace("/?auth=identity-not-linked");
+                  return;
+                }
                 if (failed && attempt && fragment.get("heimdall_error") === "link_initiator_mismatch") {
                   location.replace("/Membership/LinkedAccounts?result=identity_linked_elsewhere");
                   return;
