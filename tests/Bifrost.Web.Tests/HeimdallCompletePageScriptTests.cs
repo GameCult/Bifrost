@@ -124,6 +124,9 @@ public sealed class HeimdallCompletePageScriptTests
         Assert.DoesNotContain("submit", run.Events);
         Assert.Contains(run.Events, x => x.StartsWith("replaceState:", StringComparison.Ordinal) && !x.Contains('#'));
 
+        // A sign-in for a login no account holds names the refusal on the home page.
+        Assert.Equal("replace:/?auth=identity-not-linked", (await RunScenariosAsync())["sign-in-not-linked"].Events[^1]);
+
         // Without an attempt, from the query only, or for any other refusal text, it is the ordinary error exit.
         foreach (var name in new[] { "link-refused-elsewhere-no-attempt", "other-refusal-text", "refusal-in-query-only" })
         {

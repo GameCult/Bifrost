@@ -167,11 +167,12 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         var carried = await (await visitor.GetAsync(landed.Headers.Location)).Content.ReadAsStringAsync();
         Assert.DoesNotContain("provider=github", carried);
         Assert.Contains("/auth/heimdall/discord", carried);
+        Assert.Contains("/auth/heimdall/google", carried);
 
         // The hand-typed URL is refused with the way forward; without the cookie it is not.
         using var typed = await visitor.GetAsync("/auth/sign-in?provider=github&returnUrl=%2F");
         Assert.Equal(HttpStatusCode.Conflict, typed.StatusCode);
-        Assert.Contains("Discord, Patreon or Twitch", await typed.Content.ReadAsStringAsync());
+        Assert.Contains("Discord, Patreon, Twitch or Google", await typed.Content.ReadAsStringAsync());
         using var bare = await Client().GetAsync("/auth/sign-in?provider=github&returnUrl=%2F");
         Assert.NotEqual(HttpStatusCode.Conflict, bare.StatusCode);
     }

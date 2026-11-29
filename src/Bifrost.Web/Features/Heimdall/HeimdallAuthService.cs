@@ -37,7 +37,8 @@ public sealed class HeimdallAuthService(
     LinkedAccountsSnapshots snapshots,
     PasskeyCeremonies ceremonies,
     PasskeyService passkeys,
-    MergeProofs mergeProofs)
+    MergeProofs mergeProofs,
+    Bifrost.Web.Features.Invites.ChatInviteService chatInvites)
 {
     public const string ErrorRedirect = "/?auth=heimdall-error";
     public const string AppSecretHeader = "x-heimdall-app-secret";
@@ -46,8 +47,15 @@ public sealed class HeimdallAuthService(
     {
         "discord",
         "patreon",
-        "twitch"
+        "twitch",
+        "google"
     };
+
+    /// <summary>
+    /// The providers that mint no account on their own: Heimdall makes one for them only under a first-login grant
+    /// (docs/service-contract.md, "Invite grant"), so only their sign-in starts may ask for it.
+    /// </summary>
+    private static readonly HashSet<string> GrantProviders = new(StringComparer.OrdinalIgnoreCase) { "google" };
 
     /// <summary>The headers HttpClient logging must never write: the app secret and any bearer.</summary>
     public static bool RedactsHeader(string header) =>
@@ -114,13 +122,19 @@ public sealed class HeimdallAuthService(
             : null;
         var nonce = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
 
+        // The grant says "Bifrost has invited this person": asked only when this very start carries a live invite. It never
+        // grants membership or chat; ChatInviteService.RedeemCarriedAsync spends the invite after the sign-in completes.
+        var grant = purpose == HeimdallAttemptPurpose.SignIn && GrantProviders.Contains(provider) && await HoldsLiveInviteAsync(requestCookies, cancellationToken)
+            ? "invite"
+            : null;
         var request = new HeimdallStartRequest(
             options.AppSlug,
             "sign_in",
             ToAttemptReturnUrl(callbackBaseUrl, nonce),
             new HeimdallHandoff("browser_completion"),
             entitlementPolicy,
-            stepUp ? true : null);
+            stepUp ? true : null,
+            grant);
 
         // Headers only: a refusal body is read through RefusedStartMessageAsync's own 4 KiB bound, not buffered whole.
         using var startMessage = new HttpRequestMessage(HttpMethod.Post, $"/v1/oauth/{provider}/start")
@@ -153,6 +167,20 @@ public sealed class HeimdallAuthService(
             proof);
         return new HeimdallAuthStartResult(
             new Uri(payload.AuthorizationUrl, UriKind.Absolute), replaceSlot ?? ChooseSlot(requestCookies), Protect(attempt));
+    }
+
+    /// <summary>True when the cookie names a live invite, read through ChatInviteService, the one owner of invites.</summary>
+    private async Task<bool> HoldsLiveInviteAsync(IEnumerable<KeyValuePair<string, string>> requestCookies, CancellationToken cancellationToken)
+    {
+        foreach (var (name, value) in requestCookies)
+        {
+            if (name == Bifrost.Web.Features.Invites.ChatInviteService.CookieName)
+            {
+                return value.Length is > 0 and <= 200 && await chatInvites.IsLiveAsync(value, cancellationToken);
+            }
+        }
+
+        return false;
     }
 
     /// <summary>A start that cannot reach Heimdall is a refusal like any other, never a 500.</summary>
@@ -1212,7 +1240,9 @@ public sealed record HeimdallStartRequest(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [property: JsonPropertyName("entitlementPolicy")] HeimdallEntitlementPolicy? EntitlementPolicy,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [property: JsonPropertyName("stepUp")] bool? StepUp = null);
+    [property: JsonPropertyName("stepUp")] bool? StepUp = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonPropertyName("firstLoginGrant")] string? FirstLoginGrant = null);
 
 public sealed record HeimdallHandoff(
     [property: JsonPropertyName("kind")] string Kind);
