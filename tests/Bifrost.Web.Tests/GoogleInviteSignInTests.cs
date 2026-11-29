@@ -50,32 +50,79 @@ public sealed class GoogleInviteSignInTests
     }
 
     [Fact]
-    public async Task A_google_start_without_a_live_invite_carries_no_grant()
+    public async Task A_google_start_with_no_cookie_or_a_junk_cookie_carries_no_grant()
     {
         using var host = new HeimdallHost();
-        var (redeemed, _) = await MintAsync(host);
-        var (revoked, revokedId) = await MintAsync(host);
-        var (expired, _) = await MintAsync(host);
-        using (var scope = host.Services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
-            var hash = ChatInviteService.Hash(redeemed);
-            (await db.ChatInvites.SingleAsync(x => x.TokenHash == hash)).RedeemedAtUtc = host.Clock.Now;
-            await scope.ServiceProvider.GetRequiredService<ChatInviteService>().RevokeAsync(revokedId, Guid.NewGuid(), CancellationToken.None);
-            await db.SaveChangesAsync();
-        }
+        await MintAsync(host);
 
-        host.Clock.Advance(ChatInviteService.Lifetime + TimeSpan.FromMinutes(1));
-        var (fresh, _) = await MintAsync(host); // minted after the jump: live, so the three above are the only dead ones.
-
-        foreach (var cookie in new string?[] { null, Jar("not-a-token"), Jar(redeemed), Jar(revoked), Jar(expired) })
+        foreach (var cookie in new string?[] { null, Jar("not-a-token") })
         {
             await host.StartAsync(provider: "google", cookieHeader: cookie);
             Assert.Equal("<absent>", Grant(host));
         }
+    }
 
-        await host.StartAsync(provider: "google", cookieHeader: Jar(fresh));
+    [Fact]
+    public async Task A_google_start_with_a_redeemed_invite_carries_no_grant()
+    {
+        using var host = new HeimdallHost();
+        var (token, _) = await MintAsync(host);
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var hash = ChatInviteService.Hash(token);
+            (await db.ChatInvites.SingleAsync(x => x.TokenHash == hash)).RedeemedAtUtc = host.Clock.Now;
+            await db.SaveChangesAsync();
+        }
+
+        await host.StartAsync(provider: "google", cookieHeader: Jar(token));
+        Assert.Equal("<absent>", Grant(host));
+    }
+
+    [Fact]
+    public async Task A_google_start_with_a_revoked_invite_carries_no_grant()
+    {
+        using var host = new HeimdallHost();
+        var (token, id) = await MintAsync(host);
+        using (var scope = host.Services.CreateScope())
+        {
+            Assert.True(await scope.ServiceProvider.GetRequiredService<ChatInviteService>().RevokeAsync(id, Guid.NewGuid(), CancellationToken.None));
+        }
+
+        await host.StartAsync(provider: "google", cookieHeader: Jar(token));
+        Assert.Equal("<absent>", Grant(host));
+    }
+
+    [Fact]
+    public async Task A_google_start_with_an_expired_invite_carries_no_grant()
+    {
+        using var host = new HeimdallHost();
+        var (token, _) = await MintAsync(host);
+        await host.StartAsync(provider: "google", cookieHeader: Jar(token));
         Assert.Equal("invite", Grant(host));
+
+        host.Clock.Advance(ChatInviteService.Lifetime + TimeSpan.FromMinutes(1));
+
+        await host.StartAsync(provider: "google", cookieHeader: Jar(token));
+        Assert.Equal("<absent>", Grant(host));
+    }
+
+    [Fact]
+    public async Task A_link_or_proof_start_with_a_live_invite_held_sends_no_grant()
+    {
+        using var host = new HeimdallHost();
+        var (token, _) = await MintAsync(host);
+        var cookies = new[] { new KeyValuePair<string, string>(ChatInviteService.CookieName, token) };
+        using var scope = host.Services.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<Bifrost.Web.Features.Heimdall.HeimdallAuthService>();
+
+        foreach (var purpose in Enum.GetValues<Bifrost.Web.Features.Heimdall.HeimdallAttemptPurpose>().Where(x => x != Bifrost.Web.Features.Heimdall.HeimdallAttemptPurpose.SignIn))
+        {
+            var before = host.Heimdall.StartBodies.Count;
+            await service.StartAsync("google", "https://localhost", Bifrost.Web.Features.Shared.LocalReturnPath.Parse("/"), false, cookies, CancellationToken.None, purpose, Guid.NewGuid().ToString());
+            Assert.Equal(before + 1, host.Heimdall.StartBodies.Count);
+            Assert.Equal("<absent>", Grant(host));
+        }
     }
 
     [Fact]

@@ -169,7 +169,7 @@ public sealed class HeimdallAuthService(
             new Uri(payload.AuthorizationUrl, UriKind.Absolute), replaceSlot ?? ChooseSlot(requestCookies), Protect(attempt));
     }
 
-    /// <summary>A start that cannot reach Heimdall is a refusal like any other, never a 500.</summary>
+    /// <summary>True when the cookie names a live invite, read through ChatInviteService, the one owner of invites.</summary>
     private async Task<bool> HoldsLiveInviteAsync(IEnumerable<KeyValuePair<string, string>> requestCookies, CancellationToken cancellationToken)
     {
         foreach (var (name, value) in requestCookies)
@@ -183,6 +183,7 @@ public sealed class HeimdallAuthService(
         return false;
     }
 
+    /// <summary>A start that cannot reach Heimdall is a refusal like any other, never a 500.</summary>
     private async Task<HttpResponseMessage> SendStartAsync(HttpRequestMessage message, CancellationToken cancellationToken)
     {
         try
