@@ -244,31 +244,6 @@ public sealed class HeimdallGoogleLinkTests
     }
 
     [Fact]
-    public async Task A_link_begun_before_a_merge_froze_the_account_does_not_continue_after_it()
-    {
-        using var host = new HeimdallHost(realSessions: true);
-        var account = HeimdallShapes.NewAccountId();
-        var survivorAccount = HeimdallShapes.NewAccountId();
-        var session = await host.SignInSessionAsync(account);
-        await host.SignInSessionAsync(survivorAccount);
-        var start = await host.StartLinkAsync(session);
-        await host.Db(async db =>
-        {
-            var folded = await db.UserAccounts.SingleAsync(x => x.HeimdallAccountId == account);
-            var survivor = await db.UserAccounts.SingleAsync(x => x.HeimdallAccountId == survivorAccount);
-            db.AccountMerges.Add(new AccountMerge { SurvivorUserAccountId = survivor.Id, FoldedUserAccountId = folded.Id, State = AccountMergeState.Confirmed, CreatedUtc = DateTimeOffset.UtcNow });
-            await db.SaveChangesAsync();
-            return 0;
-        });
-        var starts = host.Heimdall.StartBodies.Count;
-
-        var b = await StepB(host, session, start, account);
-
-        Assert.Equal(starts, host.Heimdall.StartBodies.Count); // no Google link was asked for on the frozen account
-        Assert.Equal(LinkedPage + "?result=error", Location(b.Response));
-    }
-
-    [Fact]
     public async Task A_session_of_another_account_cannot_continue_the_link()
     {
         using var host = new HeimdallHost(realSessions: true);
@@ -566,7 +541,7 @@ public sealed class HeimdallGoogleLinkTests
     }
 
     [Theory]
-    [InlineData("11")]
+    [InlineData("9")]
     [InlineData("-1")]
     [InlineData("99")]
     public async Task An_attempt_cookie_with_an_undefined_purpose_is_no_attempt_and_asks_Heimdall_for_nothing(string purpose)

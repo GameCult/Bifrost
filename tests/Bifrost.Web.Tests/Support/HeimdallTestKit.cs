@@ -200,11 +200,6 @@ public sealed class FakeHeimdall : HttpMessageHandler
 
     public Exception? JwksFailure { get; set; }
 
-    /// <summary>The account model and route of POST /v1/apps/bifrost/identity-moves (the host's clock is <see cref="Now"/>).</summary>
-    public FakeMoves Moves { get; }
-
-    public FakeHeimdall() => Moves = new FakeMoves(() => Now());
-
     public List<string> StartBodies { get; } = [];
 
     public List<string?> StartSecrets { get; } = [];
@@ -611,11 +606,6 @@ public sealed class FakeHeimdall : HttpMessageHandler
             return StepUpRoute(request, await request.Content!.ReadAsStringAsync(cancellationToken));
         }
 
-        if (request.Method == HttpMethod.Post && path == "/v1/apps/bifrost/identity-moves")
-        {
-            return Moves.Route(request, await request.Content!.ReadAsStringAsync(cancellationToken), RequiredAppSecret);
-        }
-
         if (path.StartsWith("/v1/me/identities", StringComparison.Ordinal))
         {
             return MemberRoute(request, path);
@@ -740,8 +730,6 @@ public sealed class HeimdallHost : TestWebApplicationFactory
     private readonly bool _discordRoles;
     private readonly bool _traceHttp;
     private readonly bool _realSessions;
-    private readonly bool _accountMerge;
-    private readonly string? _chatNoticesToken;
 
     public TestClock Clock { get; } = new();
 
@@ -758,12 +746,8 @@ public sealed class HeimdallHost : TestWebApplicationFactory
         bool discordRoles = true,
         string appSlug = "bifrost",
         bool traceHttp = false,
-        bool realSessions = false,
-        bool accountMerge = false,
-        string? chatNoticesToken = null)
+        bool realSessions = false)
     {
-        _accountMerge = accountMerge;
-        _chatNoticesToken = chatNoticesToken;
         _traceHttp = traceHttp;
         _realSessions = realSessions;
         _appSecret = appSecret;
@@ -792,16 +776,6 @@ public sealed class HeimdallHost : TestWebApplicationFactory
                 ["Heimdall:DiscordGuildId"] = "guild-1",
                 ["Host:PublicBaseUrl"] = _publicBaseUrl
             });
-            if (_accountMerge)
-            {
-                configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["AccountMerge:Enabled"] = "true" });
-            }
-
-            if (_chatNoticesToken is not null)
-            {
-                configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["ChatNotices:Token"] = _chatNoticesToken });
-            }
-
             if (_discordRoles)
             {
                 configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Heimdall:DiscordAllowedRoleIds:0"] = "role-1" });
@@ -830,15 +804,9 @@ public sealed class HeimdallHost : TestWebApplicationFactory
 
             services.RemoveAll<TimeProvider>();
             services.AddSingleton<TimeProvider>(Clock);
-            // The merge sweeper ticks on the wall clock; a host on a manual clock drives the saga itself (AccountMergeSagaTests runs the sweeper's own loop).
-            foreach (var sweeper in services.Where(x => x.ImplementationType == typeof(Bifrost.Web.Features.Membership.AccountMergeSweeper)).ToList())
-            {
-                services.Remove(sweeper);
-            }
             services.AddHttpClient(HeimdallTokenVerifier.ClientName).ConfigurePrimaryHttpMessageHandler(() => Heimdall);
             services.AddHttpClient<HeimdallAuthService>().ConfigurePrimaryHttpMessageHandler(() => Heimdall);
             services.AddHttpClient<HeimdallMemberClient>().ConfigurePrimaryHttpMessageHandler(() => Heimdall);
-            services.AddHttpClient<HeimdallIdentityMoveClient>().ConfigurePrimaryHttpMessageHandler(() => Heimdall);
         });
     }
 

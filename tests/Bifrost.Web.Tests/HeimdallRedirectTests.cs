@@ -26,7 +26,6 @@ public sealed class HeimdallRedirectTests
     [InlineData(typeof(HeimdallAuthService), 302)]
     [InlineData(typeof(HeimdallMemberClient), 307)]
     [InlineData(typeof(HeimdallMemberClient), 302)]
-    [InlineData(typeof(HeimdallIdentityMoveClient), 307)]
     public async Task A_redirect_from_Heimdall_is_not_followed_and_no_secret_or_bearer_reaches_the_other_host(Type client, int code)
     {
         int first = FreePort(), second = FreePort();

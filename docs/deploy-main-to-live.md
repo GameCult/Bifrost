@@ -277,8 +277,7 @@ COMMIT;
 
 Then point `/srv/bifrost/app/current` at the previous release and start it, as in Rollback. Go **only this far**: the same release
 also brings `AddAccountMergeSaga`, whose `Down` refuses while any merge row exists, so never roll
-the schema back past `20261114140000_AddAccountMergeNoticeAcks` once a merge has been made. The live-PG test
-`Reverting_the_migration_is_refused_while_any_merge_exists` pins that refusal and the `Down` through `AddChatInvites`.
+the schema back past `20261114140000_AddAccountMergeNoticeAcks` once a merge has been made.
 
 ## What this plan does not do
 
