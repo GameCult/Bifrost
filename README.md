@@ -96,7 +96,6 @@ For the full staged roadmap, including contribution points, revenue share, patro
 - export the Eve provider store with `node tools/provider-advertisement.mjs export --out .bifrost/provider-store.cc`
 - provider advertisement commands require explicit `BIFROST_ROOT_VERSE` and
   `BIFROST_MACHINE_ID` deployment identity
-- inspect the interactive Motion Verse surface at `/eve/governance/surface` while signed in as an active member
 - container smoke test with `docker compose -f compose.local.yaml up --build`
 - container smoke tests may hit `/healthz` and `/readyz` as product probes.
   Provider advertisements, Docker health, and deploy gates must come from
@@ -107,7 +106,7 @@ For the full staged roadmap, including contribution points, revenue share, patro
 
 Before implementation work starts in a new session, read these files in order:
 
-1. [AGENTS.md](E:\Projects\Bifrost\AGENTS.md)
+1. [AGENTS.md](AGENTS.md)
 2. [docs/bifrost-mvp-plan.md](E:\Projects\Bifrost\docs\bifrost-mvp-plan.md)
 3. [docs/jurisdiction-map.md](E:\Projects\Bifrost\docs\jurisdiction-map.md)
 4. [docs/bridge.md](E:\Projects\Bifrost\docs\bridge.md)

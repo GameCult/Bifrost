@@ -15,7 +15,7 @@ const ME = `@eureka:${HS}`;
 const KIKO = `@kiko:${HS}`;
 const STRANGER = `@stranger:${HS}`;
 const LENA = `@lena:${HS}`;
-const PLATFORM = ["disc", "ord"].join("");
+const PLATFORM = "discord";
 const SEC = 1000, W = 600 * SEC, T0 = 1_000_000_000_000;
 const msg = (id, sender, ts, content = {}) => ({ type: "m.room.message", event_id: id, sender, origin_server_ts: ts, content: { msgtype: "m.text", body: `line ${id}`, ...content } });
 const tagKiko = { "m.mentions": { user_ids: [KIKO] } };
