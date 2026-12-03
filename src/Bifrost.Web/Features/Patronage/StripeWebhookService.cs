@@ -66,7 +66,7 @@ public sealed class StripeWebhookService(
 
         var patronageAccount = await ResolvePatronageAccountAsync(session, stripeOptions, cancellationToken);
 
-        if (patronageAccount is null)
+        if (patronageAccount?.Membership is null || patronageAccount.Membership.Status == MembershipStatus.Suspended)
         {
             return StripeWebhookResult.NotConfigured(
                 "Stripe checkout session is not linked to an unsuspended Bifrost patron account.");
@@ -83,32 +83,22 @@ public sealed class StripeWebhookService(
             ? "USD"
             : session.Currency.ToUpperInvariant();
 
-        // A checkout opened by an account that has since folded pays the survivor: the write gate behind RecordSupportEventAsync routes it.
-        PatronSupportEvent supportEvent;
-        try
-        {
-            supportEvent = await patronageService.RecordSupportEventAsync(
-                actorUserAccountId: null,
-                patronageAccount.Id,
-                PatronSupportEventKind.OneTimeDonation,
-                amount,
-                currencyCode,
-                session.Id,
-                ExternalPatronProvider.Stripe,
-                stripeEvent.Id,
-                session.Customer,
-                string.Empty,
-                DateTimeOffset.FromUnixTimeSeconds(stripeEvent.Created),
-                isCurrentRecurringSupport: false,
-                BuildNotes(session),
-                cancellationToken,
-                projectId.ProjectId);
-        }
-        catch (PatronSupportRefusedException)
-        {
-            return StripeWebhookResult.NotConfigured(
-                "Stripe checkout session is not linked to an unsuspended Bifrost patron account.");
-        }
+        await patronageService.RecordSupportEventAsync(
+            actorUserAccountId: null,
+            patronageAccount.Id,
+            PatronSupportEventKind.OneTimeDonation,
+            amount,
+            currencyCode,
+            session.Id,
+            ExternalPatronProvider.Stripe,
+            stripeEvent.Id,
+            session.Customer,
+            string.Empty,
+            DateTimeOffset.FromUnixTimeSeconds(stripeEvent.Created),
+            isCurrentRecurringSupport: false,
+            BuildNotes(session),
+            cancellationToken,
+            projectId.ProjectId);
 
         return StripeWebhookResult.Processed("Stripe patronage support event recorded.");
     }

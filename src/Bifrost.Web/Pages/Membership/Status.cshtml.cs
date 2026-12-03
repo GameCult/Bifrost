@@ -1,24 +1,16 @@
-using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
 using System.Security.Claims;
-using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Shared;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc.RazorPages;
-using Microsoft.EntityFrameworkCore;
 
 namespace Bifrost.Web.Pages.Membership;
 
 [Authorize]
-public sealed class StatusModel(
-    ICurrentBifrostActorAccessor actorAccessor,
-    BifrostDbContext dbContext) : PageModel
+public sealed class StatusModel(ICurrentBifrostActorAccessor actorAccessor) : PageModel
 {
     /// <summary>Whether this session belongs to a Heimdall account whose logins the Linked accounts page can manage.</summary>
     public bool CanManageLogins => User.FindFirstValue(BifrostClaimTypes.HeimdallAccountId) is { Length: > 0 };
-
-    /// <summary>Whether this account is in, or was in, a merge: the link to Merge status is shown only then.</summary>
-    public bool HasMerges { get; private set; }
 
     public CurrentBifrostActor Actor { get; private set; } = CurrentBifrostActor.Anonymous;
 
@@ -51,8 +43,5 @@ public sealed class StatusModel(
     public async Task OnGetAsync(CancellationToken cancellationToken)
     {
         Actor = await actorAccessor.GetAsync(cancellationToken);
-        HasMerges = Actor.Merge is not null
-            || (Actor.UserAccount is { } account
-                && await dbContext.AccountMerges.AnyAsync(x => x.SurvivorUserAccountId == account.Id || x.FoldedUserAccountId == account.Id, cancellationToken));
     }
 }

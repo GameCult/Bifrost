@@ -131,13 +131,6 @@ builder.Services.AddSingleton<RegistrationRateLimit>();
 builder.Services.AddScoped<NativeRegistration>();
 builder.Services.AddScoped<Bifrost.Web.Features.Invites.ChatInviteService>();
 builder.Services.AddHostedService<SealedBallotCloser>();
-builder.Services.AddOptions<AccountMergeOptions>().BindConfiguration(AccountMergeOptions.SectionName);
-builder.Services.AddScoped<Bifrost.Web.Features.Membership.AccountMergeLedger>();
-builder.Services.AddScoped<Bifrost.Web.Features.Membership.AccountMergeSaga>();
-builder.Services.AddScoped<Bifrost.Web.Features.Membership.MergeNoticeFeed>();
-builder.Services.AddOptions<ChatNoticesOptions>().BindConfiguration(ChatNoticesOptions.SectionName);
-builder.Services.AddSingleton<Bifrost.Web.Features.Membership.MergeProofs>();
-builder.Services.AddHostedService<Bifrost.Web.Features.Membership.AccountMergeSweeper>();
 builder.Services.AddScoped<PatronageService>();
 builder.Services.AddScoped<StripeWebhookService>();
 builder.Services.AddScoped<HeimdallPatronSupportIntakeService>();
@@ -149,7 +142,7 @@ builder.Services.AddScoped<ReadinessService>();
 builder.Services.AddScoped<ApplicationBootstrapper>();
 builder.Services.AddSingleton<StartupConfigurationValidator>();
 builder.Services.AddScoped<IAuthorizationHandler, ActiveMemberAuthorizationHandler>();
-// The app-secret and member-bearer clients and the mover: no redirects (see HeimdallClientServices).
+// The app-secret and member-bearer clients: no redirects (see HeimdallClientServices).
 builder.Services.AddHeimdallClients();
 builder.Services.AddSingleton<LinkedAccountsSnapshots>();
 builder.Services.AddSingleton<Bifrost.Web.Features.Passkeys.PasskeyRelyingParty>();
@@ -881,8 +874,6 @@ app.MapPost("/api/sealed-motions/{id:guid}/mind", async (
         : await SealedCall(async () => await service.HandleAsync(id, envelope, ct));
 }).AllowAnonymous();
 
-MergeNoticeEndpoints.Map(app);
-
 app.MapGet("/auth/heimdall/complete", (HttpContext httpContext) =>
 {
     httpContext.Response.Headers.CacheControl = "no-store";
@@ -917,10 +908,7 @@ app.MapPost("/auth/heimdall/complete", async (
                 held.Value.Value,
                 form?["code"].ToString(),
                 form?["pendingLinkId"].ToString(),
-                // A folded or frozen account links nothing: the actor accessor's standing decides, not the raw claim.
-                (await httpContext.RequestServices.GetRequiredService<ICurrentBifrostActorAccessor>().GetAsync(cancellationToken)).Merge is null
-                    ? httpContext.User.FindFirstValue(BifrostClaimTypes.HeimdallAccountId)
-                    : null,
+                httpContext.User.FindFirstValue(BifrostClaimTypes.HeimdallAccountId),
                 cancellationToken);
             if (step.Next is not null)
             {
@@ -942,7 +930,7 @@ app.MapPost("/auth/heimdall/complete", async (
             }
 
             httpContext.Response.Cookies.Delete(step.CookieName, HeimdallAttemptCookie.DeleteOptions());
-            return Results.LocalRedirect(HeimdallLinkOutcomes.Redirect(step.Outcome!.Value, step.ReturnPath));
+            return Results.LocalRedirect(HeimdallLinkOutcomes.Redirect(step.Outcome!.Value));
         }
 
         var signIn = await heimdallAuthService.CompleteAsync(
@@ -969,7 +957,7 @@ app.MapPost("/auth/heimdall/complete", async (
         }
 
         return linking
-            ? Results.LocalRedirect(HeimdallLinkOutcomes.Redirect(HeimdallLinkOutcome.Error, heimdallAuthService.MergeReturnPathOf(held?.Value, attempt)))
+            ? Results.LocalRedirect(HeimdallLinkOutcomes.Redirect(HeimdallLinkOutcome.Error))
             : Results.Redirect(HeimdallAuthService.ErrorRedirect);
     }
 }).AllowAnonymous();

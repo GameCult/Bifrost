@@ -85,12 +85,11 @@ public sealed class ChatInviteService(BifrostDbContext db, AuditTrailService aud
     }
 
     /// <summary>
-    /// The one reading of "invited", for every decision that asks it (token, userinfo, redemption): a redeemed chat invite, an invite carried by an
-    /// account merged into this one, or an Active membership. Derived at read time, never copied to MAS or Synapse. The account needs its Membership loaded.
+    /// The one reading of "invited", for every decision that asks it (token, userinfo, redemption): a redeemed chat invite
+    /// or an Active membership. Derived at read time, never copied to MAS or Synapse. The account needs its Membership loaded.
     /// </summary>
-    public static async Task<bool> IsInvitedAsync(BifrostDbContext db, UserAccount account, CancellationToken cancellationToken) =>
-        account.ChatInvitedAtUtc is not null || new CurrentBifrostActor(true, account).IsActiveMember
-        || await Bifrost.Web.Features.Membership.AccountMergeLedger.CarriedInviteAsync(db, account.Id, cancellationToken) is not null;
+    public static bool IsInvited(UserAccount account) =>
+        account.ChatInvitedAtUtc is not null || new CurrentBifrostActor(true, account).IsActiveMember;
 
     public void Carry(HttpContext http, string token) =>
         http.Response.Cookies.Append(CookieName, token, CookieOptions(CookieLifetime));
@@ -114,7 +113,7 @@ public sealed class ChatInviteService(BifrostDbContext db, AuditTrailService aud
         var account = await db.UserAccounts.Include(x => x.Membership).SingleOrDefaultAsync(x => x.Id == accountId, cancellationToken);
         if (invite is null || account is null
             || invite.RedeemedAtUtc is not null || invite.RevokedAtUtc is not null || invite.ExpiresAtUtc <= now
-            || await IsInvitedAsync(db, account, cancellationToken))
+            || IsInvited(account))
         {
             return;
         }

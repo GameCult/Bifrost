@@ -1,6 +1,5 @@
 using System.Security.Claims;
 using Bifrost.Web.Data;
-using Bifrost.Web.Features.Membership;
 using Microsoft.EntityFrameworkCore;
 
 namespace Bifrost.Web.Features.Shared;
@@ -12,8 +11,7 @@ public interface ICurrentBifrostActorAccessor
 
 public sealed class CurrentBifrostActorAccessor(
     IHttpContextAccessor httpContextAccessor,
-    BifrostDbContext dbContext,
-    AccountMergeLedger ledger) : ICurrentBifrostActorAccessor
+    BifrostDbContext dbContext) : ICurrentBifrostActorAccessor
 {
     private const string CacheKey = "Bifrost.CurrentActor";
 
@@ -70,16 +68,6 @@ public sealed class CurrentBifrostActorAccessor(
         if (userAccount is null && hasGitHubUserId)
         {
             userAccount = await accounts.SingleOrDefaultAsync(x => x.GitHubUserId == gitHubUserId, cancellationToken);
-        }
-
-        // A folded or frozen account acts as nobody on every route: this is the one gate (merge ledger standing, derived per request).
-        if (userAccount is not null)
-        {
-            var standing = await ledger.StandingAsync(userAccount.Id, cancellationToken);
-            if (standing is not null)
-            {
-                return Cache(httpContext, new CurrentBifrostActor(true, null) { Merge = standing });
-            }
         }
 
         return Cache(httpContext, new CurrentBifrostActor(true, userAccount));

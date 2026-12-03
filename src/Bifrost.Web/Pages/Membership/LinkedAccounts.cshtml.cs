@@ -1,12 +1,10 @@
 using System.Security.Claims;
 using Bifrost.Web.Configuration;
 using Bifrost.Web.Features.Heimdall;
-using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Passkeys;
 using Bifrost.Web.Features.Shared;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.Extensions.Options;
 
@@ -24,9 +22,7 @@ public sealed class LinkedAccountsModel(
     HeimdallAuthService heimdallAuthService,
     LinkedAccountsSnapshots snapshots,
     PasskeyService passkeys,
-    ICurrentBifrostActorAccessor actors,
     IOptions<BifrostHostOptions> hostOptions,
-    IOptions<AccountMergeOptions> mergeOptions,
     ILogger<LinkedAccountsModel> logger) : PageModel
 {
     private static readonly Dictionary<string, string> ProviderNames = new(StringComparer.Ordinal)
@@ -36,25 +32,7 @@ public sealed class LinkedAccountsModel(
         ["google"] = "Google"
     };
 
-    /// <summary>
-    /// A folded or frozen account manages no logins and enrols no passkey: the page's handlers all begin a Heimdall flow on the
-    /// account's raw claim, so the one gate is here, on the actor accessor's standing, before any handler runs.
-    /// </summary>
-    public override async Task OnPageHandlerExecutionAsync(PageHandlerExecutingContext context, PageHandlerExecutionDelegate next)
-    {
-        if ((await actors.GetAsync(context.HttpContext.RequestAborted)).Merge is not null)
-        {
-            context.Result = Forbid();
-            return;
-        }
-
-        await base.OnPageHandlerExecutionAsync(context, next);
-    }
-
     private string? AccountId => User.FindFirstValue(BifrostClaimTypes.HeimdallAccountId) is { Length: > 0 } id ? id : null;
-
-    /// <summary>Whether the merge page exists on this server (a flag, dark until Heimdall can move logins).</summary>
-    public bool MergeEnabled => mergeOptions.Value.Enabled;
 
     /// <summary>The wording of the outcome the page was sent back with: a closed set, null for anything else.</summary>
     public string? ResultMessage { get; private set; }

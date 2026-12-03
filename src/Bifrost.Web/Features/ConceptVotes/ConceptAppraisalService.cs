@@ -2,7 +2,6 @@ using System.Net;
 using Bifrost.Web.Configuration;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
-using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Shared;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -81,30 +80,19 @@ public sealed class ConceptAppraisalService(
             ? string.Empty
             : NetworkPrefix.Tag(client, opts.IPv4PrefixLength, opts.IPv6PrefixLength, opts.NetworkTagSecret);
 
-        // A voter resolved before a merge froze the account must not write an appraisal after it: the write gate reads standing at the write.
-        Task<CastResult> Write() => voter.UserAccountId is { } voterAccountId
-            ? AccountMergeLedger.WriteAsAsync(
-                dbContext,
-                voterAccountId,
-                standing => standing is null ? WriteAppraisalAsync(subject, voter, stance, tag, cancellationToken) : Task.FromResult(CastResult.NoVoter),
-                cancellationToken)
-            : WriteAppraisalAsync(subject, voter, stance, tag, cancellationToken);
-
         try
         {
-            return await Write();
+            return await WriteAppraisalAsync(subject, voter, stance, tag, cancellationToken);
         }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: UniqueViolation })
         {
-            // A concurrent cast by the same voter won the insert (and the failed save aborted the gate's transaction): go through the
-            // gate again, which now finds their row and applies this stance to it, once.
             dbContext.ChangeTracker.Clear();
             if (await FindAppraisalAsync(subject.Id, voter.Key, cancellationToken) is null)
             {
                 throw;
             }
 
-            return await Write();
+            return await WriteAppraisalAsync(subject, voter, stance, tag, cancellationToken);
         }
     }
 

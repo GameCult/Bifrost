@@ -23,7 +23,6 @@ namespace Bifrost.Web.Features.Oidc;
 public static class OidcEndpoints
 {
     public const string SuspendedDescription = "The account is suspended.";
-    public const string MergedDescription = "The account is part of an account merge and can no longer sign in.";
     public const string NoIdentityDescription = "The account has no Bifrost identity.";
     public const string ReservedIdentityDescription = "The account's Bifrost identity is reserved.";
     public const string ConsentRequiredDescription = "Agreement to the training notice in force is needed to speak in a recorded room.";
@@ -58,7 +57,7 @@ public static class OidcEndpoints
         // every member or governance surface keeps asking for Active itself (the Active-member policy, IsActiveMember, ActiveMemberIdAsync).
         if (actor.UserAccount is null)
         {
-            return Deny(Errors.AccessDenied, actor.Merge is not null ? MergedDescription : NoIdentityDescription);
+            return Deny(Errors.AccessDenied, NoIdentityDescription);
         }
 
         if (actor.Membership?.Status == MembershipStatus.Suspended)
@@ -105,7 +104,7 @@ public static class OidcEndpoints
 
         // Chat is by invitation: a chat token goes only to an invited account or an Active member, and an account that is neither is not
         // sent on to agree to a notice. Read again at token and userinfo time by ChatRefusalAsync; a desk token asks no invite.
-        if (!IsDeskToken(principal) && !await Bifrost.Web.Features.Invites.ChatInviteService.IsInvitedAsync(db, account, http.RequestAborted))
+        if (!IsDeskToken(principal) && !Bifrost.Web.Features.Invites.ChatInviteService.IsInvited(account))
         {
             return Deny(Errors.AccessDenied, NotInvitedDescription);
         }
@@ -185,18 +184,12 @@ public static class OidcEndpoints
             return SuspendedDescription;
         }
 
-        // A folded or frozen subject's chat sessions end: token, userinfo and the logout reconciler all read this one refusal.
-        if (await AccountMergeLedger.StandingAsync(db, accountId, cancellationToken) is not null)
-        {
-            return MergedDescription;
-        }
-
         if (deskToken)
         {
             return null;
         }
 
-        if (!await Bifrost.Web.Features.Invites.ChatInviteService.IsInvitedAsync(db, account, cancellationToken))
+        if (!Bifrost.Web.Features.Invites.ChatInviteService.IsInvited(account))
         {
             return NotInvitedDescription;
         }
@@ -208,12 +201,6 @@ public static class OidcEndpoints
     internal static async Task<Guid?> ActiveMemberIdAsync(BifrostDbContext db, string? subject, CancellationToken cancellationToken)
     {
         if (!Guid.TryParse(subject, out var accountId))
-        {
-            return null;
-        }
-
-        // A folded or frozen subject's live token acts as nobody on the desk too: the same standing the cookie gate and ChatRefusalAsync read.
-        if (await AccountMergeLedger.StandingAsync(db, accountId, cancellationToken) is not null)
         {
             return null;
         }

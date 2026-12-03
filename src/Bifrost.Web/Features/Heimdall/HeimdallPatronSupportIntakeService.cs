@@ -78,8 +78,6 @@ public sealed class HeimdallPatronSupportIntakeService(
                     $"No Bifrost account is linked to Heimdall account {request.HeimdallAccountId}.");
         }
 
-        // The write gate behind RecordSupportEventAsync routes a folded account's event to its survivor and journals it, and on a
-        // provider retry returns the stored event, journalling it if it sits on the survivor and was left unjournalled.
         var supportEvent = await patronageService.RecordSupportEventAsync(
             actorUserAccountId: null,
             userAccountId: user.Id,

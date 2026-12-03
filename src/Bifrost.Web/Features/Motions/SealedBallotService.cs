@@ -3,7 +3,6 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
-using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Shared;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -100,26 +99,21 @@ public sealed class SealedBallotService(
             throw new SealedBallotException(SealedBallotFailure.Invalid, "A commitment is 64 lowercase hex characters (SHA-256).");
         }
 
-        var ballot = await AccountMergeLedger.WriteAsAsync(dbContext, user.Id, async standing =>
+        var ballot = await dbContext.SealedBallots
+            .SingleOrDefaultAsync(x => x.MotionId == motionId && x.UserAccountId == user.Id, cancellationToken);
+        if (ballot is null)
         {
-            RequireStanding(standing);
-            var written = await dbContext.SealedBallots
-                .SingleOrDefaultAsync(x => x.MotionId == motionId && x.UserAccountId == user.Id, cancellationToken);
-            if (written is null)
-            {
-                written = new SealedBallot { MotionId = motionId, UserAccountId = user.Id };
-                dbContext.SealedBallots.Add(written);
-            }
-            else
-            {
-                written.Revision++;
-            }
+            ballot = new SealedBallot { MotionId = motionId, UserAccountId = user.Id };
+            dbContext.SealedBallots.Add(ballot);
+        }
+        else
+        {
+            ballot.Revision++;
+        }
 
-            written.Commitment = commitment;
-            written.CommittedAtUtc = now;
-            await dbContext.SaveChangesAsync(cancellationToken);
-            return written;
-        }, cancellationToken);
+        ballot.Commitment = commitment;
+        ballot.CommittedAtUtc = now;
+        await dbContext.SaveChangesAsync(cancellationToken);
 
         await auditTrailService.RecordAsync(
             user.Id, nameof(Motion), motionId, "sealed.committed",
@@ -166,43 +160,36 @@ public sealed class SealedBallotService(
 
         // RevealSeq and Status are concurrency tokens. A conflict means either the close froze the set (refuse, truthfully) or
         // another voter's reveal landed first while the window is still open (re-read the row and write again).
-        // Standing is read once, under the gate's lock, which holds across every attempt: a merge cannot freeze the account between them.
-        await AccountMergeLedger.WriteAsAsync(dbContext, user.Id, async standing =>
+        for (var attempt = 0; ; attempt++)
         {
-            RequireStanding(standing);
-            for (var attempt = 0; ; attempt++)
+            ballot.RevealedCandidate = candidate;
+            ballot.RevealedReason = reason;
+            ballot.Salt = document.Salt;
+            ballot.RevealedAtUtc = now;
+            motion.RevealSeq++;
+            try
             {
-                ballot.RevealedCandidate = candidate;
-                ballot.RevealedReason = reason;
-                ballot.Salt = document.Salt;
-                ballot.RevealedAtUtc = now;
-                motion.RevealSeq++;
-                try
+                await dbContext.SaveChangesAsync(cancellationToken);
+                break;
+            }
+            catch (DbUpdateConcurrencyException error)
+            {
+                foreach (var entry in error.Entries)
                 {
-                    await dbContext.SaveChangesAsync(cancellationToken);
-                    break;
+                    await entry.ReloadAsync(cancellationToken);
                 }
-                catch (DbUpdateConcurrencyException error)
+
+                if (PhaseOf(motion, now) != SealedPhase.Reveal)
                 {
-                    foreach (var entry in error.Entries)
-                    {
-                        await entry.ReloadAsync(cancellationToken);
-                    }
+                    throw new SealedBallotException(SealedBallotFailure.WrongPhase, "The motion closed; the reveal window is over.");
+                }
 
-                    if (PhaseOf(motion, now) != SealedPhase.Reveal)
-                    {
-                        throw new SealedBallotException(SealedBallotFailure.WrongPhase, "The motion closed; the reveal window is over.");
-                    }
-
-                    if (attempt >= 4)
-                    {
-                        throw new SealedBallotException(SealedBallotFailure.WrongPhase, "The reveal is contended; send it again.");
-                    }
+                if (attempt >= 4)
+                {
+                    throw new SealedBallotException(SealedBallotFailure.WrongPhase, "The reveal is contended; send it again.");
                 }
             }
-
-            return true;
-        }, cancellationToken);
+        }
 
         await auditTrailService.RecordAsync(
             user.Id, nameof(Motion), motionId, "sealed.revealed",
@@ -372,15 +359,6 @@ public sealed class SealedBallotService(
     private static IReadOnlyList<string> CandidatesOf(Motion motion) => motion.Candidates.Split('\n');
 
     private static string NameOf(UserAccount user) => user.MemberProfile?.Nickname ?? user.DisplayName;
-
-    // A member resolved before a merge froze the account must not write a ballot after it: the write gate reads standing at the write.
-    private static void RequireStanding(MergeStanding? standing)
-    {
-        if (standing is not null)
-        {
-            throw new SealedBallotException(SealedBallotFailure.Forbidden, "An active member is required.");
-        }
-    }
 
     private static UserAccount RequireMember(CurrentBifrostActor actor) =>
         actor is { IsActiveMember: true, UserAccount: { } user }

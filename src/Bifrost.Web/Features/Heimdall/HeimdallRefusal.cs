@@ -11,14 +11,7 @@ public static class HeimdallRefusal
     /// The error code in the first 4 KiB of a body when it is a short snake_case token, else null. A body that cannot be
     /// read or parsed yields null: a refusal never becomes a 500, and free text or tokens never reach a log or a page.
     /// </summary>
-    public static async Task<string?> CodeAsync(HttpResponseMessage response, CancellationToken cancellationToken) =>
-        (await ReadAsync(response, cancellationToken))?.Code;
-
-    /// <summary>
-    /// The error code plus the two qualifiers a move refusal carries (the contract's `proof`, only "from" or "to", and `provider`, a
-    /// short snake_case token), each kept only when it is that safe shape. Nothing else of the body is read. Null when no code reads.
-    /// </summary>
-    public static async Task<HeimdallRefusalBody?> ReadAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    public static async Task<string?> CodeAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
         try
         {
@@ -33,8 +26,7 @@ public static class HeimdallRefusal
             using var body = JsonDocument.Parse(head.AsMemory(0, length));
             if (body.RootElement.ValueKind == JsonValueKind.Object && Token(body.RootElement, "error", 64) is { } code)
             {
-                var proof = body.RootElement.TryGetProperty("proof", out var side) && side.ValueKind == JsonValueKind.String ? side.GetString() : null;
-                return new HeimdallRefusalBody(code, proof is "from" or "to" ? proof : null, Token(body.RootElement, "provider", 32));
+                return code;
             }
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
@@ -53,6 +45,3 @@ public static class HeimdallRefusal
             ? text
             : null;
 }
-
-/// <summary>A Heimdall refusal's safe fields: the code, the proof side ("from"/"to") and the provider, when present and well formed.</summary>
-public sealed record HeimdallRefusalBody(string Code, string? Proof, string? Provider);
