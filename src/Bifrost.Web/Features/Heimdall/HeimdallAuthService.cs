@@ -1303,3 +1303,26 @@ public static class HeimdallAttemptCookie
     /// </summary>
     public static CookieOptions DeleteOptions() => new() { Path = BifrostCookies.Path, Secure = true };
 }
+
+public static class HeimdallClientServices
+{
+    /// <summary>
+    /// Every Heimdall client Bifrost owns. The auth client carries the app secret and the member client only the member's
+    /// bearer; both share the header redaction.
+    /// </summary>
+    public static void AddHeimdallClients(this IServiceCollection services)
+    {
+        services.AddHttpClient<HeimdallAuthService>((serviceProvider, client) =>
+                HeimdallAuthService.ConfigureClient(client, serviceProvider.GetRequiredService<IOptions<HeimdallOptions>>().Value))
+            .WithoutRedirects()
+            .RedactLoggedHeaders(HeimdallAuthService.RedactsHeader);
+        services.AddHttpClient<HeimdallMemberClient>((serviceProvider, client) =>
+                HeimdallMemberClient.ConfigureClient(client, serviceProvider.GetRequiredService<IOptions<HeimdallOptions>>().Value))
+            .WithoutRedirects()
+            .RedactLoggedHeaders(HeimdallAuthService.RedactsHeader);
+    }
+
+    /// <summary>A 3xx from Heimdall is its answer: following it would carry the app secret or a member's bearer to another origin.</summary>
+    public static IHttpClientBuilder WithoutRedirects(this IHttpClientBuilder builder) =>
+        builder.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(2) });
+}
