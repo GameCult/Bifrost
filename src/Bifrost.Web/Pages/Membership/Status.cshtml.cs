@@ -1,5 +1,6 @@
 using Bifrost.Web.Domain;
 using System.Security.Claims;
+using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Shared;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc.RazorPages;

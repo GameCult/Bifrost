@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Bifrost.Web.Configuration;
 using Bifrost.Web.Features.Heimdall;
+using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Passkeys;
 using Bifrost.Web.Features.Shared;
 using Microsoft.AspNetCore.Authorization;

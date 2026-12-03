@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using Bifrost.Web.Data;
+using Bifrost.Web.Features.Membership;
 using Microsoft.EntityFrameworkCore;
 
 namespace Bifrost.Web.Features.Shared;
