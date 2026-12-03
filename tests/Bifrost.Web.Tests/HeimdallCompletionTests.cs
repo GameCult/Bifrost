@@ -762,7 +762,7 @@ public sealed class HeimdallCompletionTests
         Assert.Null(await host.Account(accountId));
         Assert.False(illFormed.Response.Headers.Contains("Set-Cookie"));
 
-        foreach (var url in new[] { "/auth/heimdall/bogus", "/auth/heimdall/twitch?access=member" })
+        foreach (var url in new[] { "/auth/heimdall/bogus", "/auth/heimdall/twitch", "/auth/heimdall/google?access=member" })
         {
             using var start = await client.GetAsync(url);
             Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);

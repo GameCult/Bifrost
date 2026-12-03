@@ -19,7 +19,7 @@ These four are the Bifrost steward's; they replace the recommendations further d
 
 1. **Name and shape: a stored `Membership.Role` (enum `AccountRole`), not a boolean.** One stored field is one reading, and an account with no role is denied by default (least privilege). `MemberRole` keeps its name and meaning; renaming it is not needed, and nothing existing is removed.
 2. **Invite: a single-use code redeemed from a form, never a token in a URL.** The issuer is shown the code once; the guest pastes it into `POST /invite/guest` (a body, not a path or query), so it reaches no log, referrer or browser history. Hashed at rest, seven days, one use, receipted on issue, accept and revoke. The issuer may bind `ExpectedProvider` (optional, narrows the invite). The sign-in return path carries only the Heimdall attempt, never the code.
-3. **Provider lists: Bifrost narrows to the intersection with Heimdall's `bifrost` profile, `discord, patreon`; no widening.** Twitch cannot start in Heimdall, so dropping it removes nothing live; it logs a deprecation warning for one release before the entry goes (deprecate before remove). Google is a sign-in provider too: a Google start carrying a live invite asks Heimdall for an invite grant, and Heimdall mints an account only under it (Bifrost PR #92). Which provider sletz uses is still the issuer's to learn.
+3. **Provider lists: Bifrost narrows to the intersection with Heimdall's `bifrost` profile, `discord, patreon`; no widening.** Twitch cannot start in Heimdall, so dropping it removes nothing live; it logs a deprecation warning for one release before the entry goes (deprecate before remove). Google is a sign-in provider too: a Google start carrying a live invite asks Heimdall for an invite grant, and Heimdall mints an account only under it (Bifrost PR #93). Which provider sletz uses is still the issuer's to learn.
 4. **Collector: a guest has no `member_id` and none of their messages are collected.** A sender with no linked member is already dropped (`docs/answer-collector-consent.md` l.197 in Heimdall). A `member_id`, and a consent record under it, exists only on promotion to `member`.
 
 ## The shape in one paragraph
@@ -108,7 +108,7 @@ issuer may not have); the issuer may still set `ExpectedProvider` (see Rulings).
      are added and the invite is spent. If the existing account is `Left` or `Erased`, refuse.
 4. Bifrost issues its own cookie as for any account. From there the guest reaches chat through the one OIDC client.
 
-Bifrost's `AllowedProviders` is `discord, patreon, twitch, google` (`HeimdallAuthService.cs`); Heimdall's `bifrost` app profile allows `discord, patreon, google` (`app-profiles.ts`, `bifrostProfile`), so Twitch cannot start in Heimdall. A Google start carrying a live invite asks Heimdall for an invite grant (PR #92); Google also stays the explicit link by a signed-in member (`HeimdallAttemptPurpose.LinkAwaitGoogle`, PRs #81 and #82). Which provider sletz uses is unknown; the issuer learns it before the first invite.
+Bifrost's `AllowedProviders` is `discord, patreon, twitch, google` (`HeimdallAuthService.cs`); Heimdall's `bifrost` app profile allows `discord, patreon, google` (`app-profiles.ts`, `bifrostProfile`), so Twitch cannot start in Heimdall. A Google start carrying a live invite asks Heimdall for an invite grant (Bifrost PR #93); Google also stays the explicit link by a signed-in member (`HeimdallAttemptPurpose.LinkAwaitGoogle`, PRs #81 and #82). Which provider sletz uses is unknown; the issuer learns it before the first invite.
 
 ## Guest rights
 

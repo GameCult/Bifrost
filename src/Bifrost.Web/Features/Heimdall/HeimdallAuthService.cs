@@ -47,7 +47,6 @@ public sealed class HeimdallAuthService(
     {
         "discord",
         "patreon",
-        "twitch",
         "google"
     };
 
@@ -338,7 +337,6 @@ public sealed class HeimdallAuthService(
 
     /// <summary>
     /// The providers Heimdall's bifrost profile admits (src/app-profiles.ts, <c>identityProviders</c>): a link or a proof can use them.
-    /// Twitch is offered for sign-in here but the profile refuses it, so it is not linkable.
     /// </summary>
     public static readonly IReadOnlyList<string> LinkableProviders = ["discord", "patreon", "google"];
 

@@ -410,7 +410,8 @@ public sealed class PlatformEndpointsTests : IClassFixture<TestWebApplicationFac
         Assert.Contains("GitHub", html);
         Assert.Contains("/auth/heimdall/discord", html);
         Assert.Contains("/auth/heimdall/patreon", html);
-        Assert.Contains("/auth/heimdall/twitch", html);
+        Assert.Contains("/auth/heimdall/google", html);
+        Assert.DoesNotContain("/auth/heimdall/twitch", html);
     }
 
     [Fact]

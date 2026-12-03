@@ -33,7 +33,7 @@
 - UI: Razor Pages
 - database: PostgreSQL
 - hosting target: `bifrost.gamecult.org` on Yggdrasil
-- deployment pattern: nginx + systemd + localhost-only Postgres, matching `E:\Projects\gamecult-ops`
+- deployment pattern: nginx + systemd + localhost-only Postgres, matching `F:\Projects\gamecult-ops`
 
 ## Naming Defaults
 
@@ -43,7 +43,7 @@
 
 ## Ops Assumptions
 
-- follow the GameCult ops pattern already documented in `E:\Projects\gamecult-ops`
+- follow the GameCult ops pattern already documented in `F:\Projects\gamecult-ops`
 - prefer one web app process for v1
 - keep Postgres bound to localhost on the host
 - add deployment runbooks to `gamecult-ops` when app work begins
@@ -57,29 +57,6 @@
 - If a question is about trust, accountability, or payout fairness, prefer auditability over automation.
 - If a question is about public work crossing GitHub, Discord, Reddit, CultNet/CultCache intake, or future collaboration surfaces, prefer Bifrost-owned requests, receipts, and routing over local helper sprawl.
 - Before debugging UI/layout, inspect the live DOM and computed styles instead of guessing from templates or CSS intent.
-
-## Starting Point For The Next Session
-
-Read these files first:
-
-1. `AGENTS.md`
-2. `README.md`
-3. `docs/jurisdiction-map.md`
-4. `docs/bridge.md`
-5. `docs/agent-transport.md`
-6. `docs/reddit.md`
-7. `docs/bifrost-mvp-plan.md`
-8. `docs/full-implementation-strategy.md`
-9. `docs/context.md`
-
-Then start the first implementation milestone:
-
-- GitHub auth
-- membership gating
-- project and member models
-- work items
-- motions
-- ledgers
 
 ## Live Postgres tests
 

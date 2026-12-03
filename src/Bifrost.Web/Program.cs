@@ -461,7 +461,7 @@ app.MapGet("/auth/sign-in", async (HttpContext httpContext, IOptions<GitHubOAuth
         await httpContext.Response.WriteAsync(
             $"""
             <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Sign in - Bifrost</title></head>
-            <body><main><h1>Use Discord, Patreon, Twitch or Google to accept this invite</h1><p>GitHub sign-in cannot accept a chat invite. <a href="/auth/sign-in?returnUrl={Uri.EscapeDataString(returnPath.Value)}">Choose another sign-in</a>.</p></main></body></html>
+            <body><main><h1>Use Discord, Patreon or Google to accept this invite</h1><p>GitHub sign-in cannot accept a chat invite. <a href="/auth/sign-in?returnUrl={Uri.EscapeDataString(returnPath.Value)}">Choose another sign-in</a>.</p></main></body></html>
             """);
         return;
     }
@@ -1073,7 +1073,6 @@ static async Task WriteSignInChooserAsync(HttpContext httpContext, string return
                 {{gitHubChoice}}
                 <a class="secondary" href="/auth/heimdall/discord?returnUrl={{encodedReturnUrl}}">Discord <span>Heimdall</span></a>
                 <a class="secondary" href="/auth/heimdall/patreon?returnUrl={{encodedReturnUrl}}">Patreon <span>Heimdall</span></a>
-                <a class="secondary" href="/auth/heimdall/twitch?returnUrl={{encodedReturnUrl}}">Twitch <span>Heimdall</span></a>
                 <a class="secondary" href="/auth/heimdall/google?returnUrl={{encodedReturnUrl}}">Google <span>Heimdall</span></a>
               </div>
               <p><small>After sign-in, Bifrost returns you to {{escapedReturnUrl}}.</small></p>
