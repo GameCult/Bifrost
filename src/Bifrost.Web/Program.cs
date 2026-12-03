@@ -138,7 +138,6 @@ builder.Services.AddScoped<Bifrost.Web.Features.Membership.MergeNoticeFeed>();
 builder.Services.AddOptions<ChatNoticesOptions>().BindConfiguration(ChatNoticesOptions.SectionName);
 builder.Services.AddSingleton<Bifrost.Web.Features.Membership.MergeProofs>();
 builder.Services.AddHostedService<Bifrost.Web.Features.Membership.AccountMergeSweeper>();
-builder.Services.AddScoped<MotionEveSurfaceService>();
 builder.Services.AddScoped<PatronageService>();
 builder.Services.AddScoped<StripeWebhookService>();
 builder.Services.AddScoped<HeimdallPatronSupportIntakeService>();
@@ -786,23 +785,6 @@ app.MapPost("/patronage/stripe/webhook", async (
         _ => Results.Text(result.Message, statusCode: StatusCodes.Status401Unauthorized)
     };
 }).AllowAnonymous();
-
-var eveGovernance = app.MapGroup("/eve/governance")
-    .RequireAuthorization(ActiveMemberRequirement.PolicyName);
-
-eveGovernance.MapGet("/surface", async (
-    ICurrentBifrostActorAccessor actorAccessor,
-    MotionGovernanceService motionGovernanceService,
-    MotionEveSurfaceService motionEveSurfaceService,
-    CancellationToken cancellationToken) =>
-{
-    var actor = await actorAccessor.GetAsync(cancellationToken);
-    var state = await motionGovernanceService.GetStateAsync(actor, cancellationToken);
-    var surface = motionEveSurfaceService.BuildSurface(state);
-    return Results.Text(
-        JsonSerializer.Serialize(surface, appJsonSerializerOptions),
-        "application/json");
-});
 
 // Sealed-ballot intake. Typed JSON documents posted directly by the voter; no ballot content ever rides in a room message,
 // and no response before close carries another member's ballot.

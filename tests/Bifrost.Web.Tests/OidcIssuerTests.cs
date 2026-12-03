@@ -169,7 +169,7 @@ public sealed class OidcIssuerTests : IClassFixture<OidcWebApplicationFactory>
         Assert.Equal(0, (await _factory.RowCountsAsync()).Votes);
 
         // Neither the session that signed in to chat nor its token opens a member or governance surface.
-        foreach (var path in new[] { "/eve/governance/surface", "/api/sealed-motions", "/App" })
+        foreach (var path in new[] { "/api/sealed-motions", "/App" })
         {
             using var viaSession = await client.GetAsync(path);
             Assert.NotEqual(HttpStatusCode.OK, viaSession.StatusCode);

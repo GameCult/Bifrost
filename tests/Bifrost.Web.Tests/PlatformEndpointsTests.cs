@@ -482,19 +482,13 @@ public sealed class PlatformEndpointsTests : IClassFixture<TestWebApplicationFac
     }
 
     [Fact]
-    public async Task Eve_governance_surface_returns_motion_verse()
+    public async Task Eve_governance_surface_is_not_mapped()
     {
         using var client = _factory.CreateClient();
 
         using var response = await client.GetAsync("/eve/governance/surface");
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var json = await response.Content.ReadAsStringAsync();
-        Assert.Contains("gamecult.eve.surface.v1", json);
-        Assert.Contains("bifrost-motion-verse", json);
-        Assert.Contains("motion.create", json);
-        Assert.Contains("cultmesh://asgard.starfire.bifrost/commands/motion", json);
-        Assert.DoesNotContain("/eve/governance/commands", json);
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 
     [Fact]
