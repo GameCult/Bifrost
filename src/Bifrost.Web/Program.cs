@@ -5,7 +5,6 @@ using System.Text.Json.Serialization;
 using Bifrost.Web.Configuration;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
-using Bifrost.Web.Features.Bridge;
 using Bifrost.Web.Features.ConceptVotes;
 using Bifrost.Web.Features.Desk;
 using Bifrost.Web.Features.GitHub;
@@ -72,10 +71,6 @@ builder.Services
     .BindConfiguration(StripeOptions.SectionName);
 
 builder.Services
-    .AddOptions<BridgeOptions>()
-    .BindConfiguration(BridgeOptions.SectionName);
-
-builder.Services
     .AddOptions<ConceptVoteOptions>()
     .BindConfiguration(ConceptVoteOptions.SectionName);
 
@@ -122,10 +117,6 @@ builder.Services.AddScoped<ICurrentBifrostActorAccessor, CurrentBifrostActorAcce
 builder.Services.AddScoped<AuditTrailService>();
 builder.Services.AddScoped<Bifrost.Web.Features.Membership.MembershipSuspensionService>();
 builder.Services.AddScoped<DashboardSnapshotService>();
-builder.Services.AddScoped<BridgeActionService>();
-builder.Services.AddScoped<AgentDispatchRunService>();
-builder.Services.AddScoped<AgentTransportReceiptService>();
-builder.Services.AddScoped<GovernanceActivityReceiptService>();
 builder.Services.AddScoped<MembershipSynchronizationService>();
 builder.Services.AddScoped<BifrostIdentityService>();
 builder.Services.AddScoped<GitHubWebhookService>();

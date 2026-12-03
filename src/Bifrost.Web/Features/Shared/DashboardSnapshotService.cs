@@ -102,76 +102,6 @@ public sealed class DashboardSnapshotService(BifrostDbContext dbContext, TimePro
                 x.OccurredAtUtc))
             .ToListAsync(cancellationToken);
 
-        var recentBridgeActions = await dbContext.BridgeActions
-            .AsNoTracking()
-            .OrderByDescending(x => x.UpdatedAtUtc)
-            .Take(6)
-            .Select(x => new DashboardBridgeAction(
-                x.Id,
-                x.ActorName,
-                x.ActorKind.ToString(),
-                x.TargetSurface.ToString(),
-                x.ActionKind.ToString(),
-                x.Status.ToString(),
-                x.Title,
-                x.TargetRepositoryFullName,
-                string.IsNullOrWhiteSpace(x.ReceiptUrl) ? x.ExternalReceiptId : x.ReceiptUrl,
-                x.UpdatedAtUtc))
-            .ToListAsync(cancellationToken);
-
-        var recentDispatchRuns = await dbContext.AgentDispatchRuns
-            .AsNoTracking()
-            .OrderByDescending(x => x.UpdatedAtUtc)
-            .Take(6)
-            .Select(x => new DashboardDispatchRun(
-                x.Id,
-                x.RequestId,
-                x.TargetRepoName,
-                x.TargetAgentIdentity,
-                x.LaunchMode,
-                x.Status.ToString(),
-                x.ThreadId,
-                x.TurnId,
-                string.IsNullOrWhiteSpace(x.Note) ? x.Error : x.Note,
-                x.UpdatedAtUtc))
-            .ToListAsync(cancellationToken);
-
-        var recentTransportReceipts = await dbContext.AgentTransportReceipts
-            .AsNoTracking()
-            .OrderByDescending(x => x.OccurredAtUtc)
-            .Take(6)
-            .Select(x => new DashboardTransportReceipt(
-                x.Id,
-                x.RequestId,
-                x.Title,
-                x.TargetRepoName,
-                x.TargetAgentIdentity,
-                x.ActivityKind.ToString(),
-                x.Status,
-                x.ActorName,
-                x.Note,
-                x.OccurredAtUtc))
-            .ToListAsync(cancellationToken);
-
-        var recentGovernanceReceipts = await dbContext.GovernanceActivityReceipts
-            .AsNoTracking()
-            .OrderByDescending(x => x.OccurredAtUtc)
-            .Take(6)
-            .Select(x => new DashboardGovernanceReceipt(
-                x.Id,
-                x.TopicId,
-                x.CommentId,
-                x.DispatchRequestId,
-                x.Title,
-                x.JurisdictionRepoName,
-                x.JurisdictionAgentIdentity,
-                x.ActivityKind.ToString(),
-                x.ActorKind,
-                x.ActorName,
-                x.Note,
-                x.OccurredAtUtc))
-            .ToListAsync(cancellationToken);
-
         var payoutPreviewNominal = await dbContext.LedgerEntries
             .AsNoTracking()
             .Where(x => x.Status == LedgerEntryStatus.Approved)
@@ -186,23 +116,13 @@ public sealed class DashboardSnapshotService(BifrostDbContext dbContext, TimePro
             OpenMotions: await dbContext.Motions.AsNoTracking().CountAsync(x => x.Status == MotionStatus.Open && x.ClosesAtUtc >= now, cancellationToken),
             PendingMembershipApprovals: outstandingApprovals,
             AssignedToCurrentMember: assignedToMe.Count,
-            ActiveBridgeActions: await dbContext.BridgeActions.AsNoTracking().CountAsync(
-                x => x.Status == BridgeActionStatus.Authorized || x.Status == BridgeActionStatus.InProgress,
-                cancellationToken),
-            ActiveDispatchRuns: await dbContext.AgentDispatchRuns.AsNoTracking().CountAsync(
-                x => x.Status == AgentDispatchRunStatus.Started,
-                cancellationToken),
             ApprovedNominalPayoutValue: payoutPreviewNominal,
             RecentWorkItems: recentWorkItems,
             OpenMotionHighlights: openMotions,
             MyAssignedWork: assignedToMe,
             MyVolunteeredWork: volunteeredByMe,
             MySubmittedWork: submittedByMe,
-            RecentActivity: recentActivity,
-            RecentBridgeActions: recentBridgeActions,
-            RecentDispatchRuns: recentDispatchRuns,
-            RecentTransportReceipts: recentTransportReceipts,
-            RecentGovernanceReceipts: recentGovernanceReceipts);
+            RecentActivity: recentActivity);
     }
 }
 
@@ -213,19 +133,13 @@ public sealed record DashboardSnapshot(
     int OpenMotions,
     int PendingMembershipApprovals,
     int AssignedToCurrentMember,
-    int ActiveBridgeActions,
-    int ActiveDispatchRuns,
     decimal ApprovedNominalPayoutValue,
     IReadOnlyList<DashboardWorkItem> RecentWorkItems,
     IReadOnlyList<DashboardMotion> OpenMotionHighlights,
     IReadOnlyList<DashboardLaneItem> MyAssignedWork,
     IReadOnlyList<DashboardLaneItem> MyVolunteeredWork,
     IReadOnlyList<DashboardLaneItem> MySubmittedWork,
-    IReadOnlyList<DashboardActivity> RecentActivity,
-    IReadOnlyList<DashboardBridgeAction> RecentBridgeActions,
-    IReadOnlyList<DashboardDispatchRun> RecentDispatchRuns,
-    IReadOnlyList<DashboardTransportReceipt> RecentTransportReceipts,
-    IReadOnlyList<DashboardGovernanceReceipt> RecentGovernanceReceipts);
+    IReadOnlyList<DashboardActivity> RecentActivity);
 
 public sealed record DashboardWorkItem(
     Guid WorkItemId,
@@ -257,54 +171,4 @@ public sealed record DashboardActivity(
     string Action,
     string Detail,
     string ActorName,
-    DateTimeOffset OccurredAtUtc);
-
-public sealed record DashboardBridgeAction(
-    Guid BridgeActionId,
-    string ActorName,
-    string ActorKind,
-    string TargetSurface,
-    string ActionKind,
-    string Status,
-    string Title,
-    string TargetRepositoryFullName,
-    string ReceiptLabel,
-    DateTimeOffset UpdatedAtUtc);
-
-public sealed record DashboardDispatchRun(
-    Guid AgentDispatchRunId,
-    string RequestId,
-    string TargetRepoName,
-    string TargetAgentIdentity,
-    string LaunchMode,
-    string Status,
-    string ThreadId,
-    string TurnId,
-    string Note,
-    DateTimeOffset UpdatedAtUtc);
-
-public sealed record DashboardTransportReceipt(
-    Guid AgentTransportReceiptId,
-    string RequestId,
-    string Title,
-    string TargetRepoName,
-    string TargetAgentIdentity,
-    string ActivityKind,
-    string Status,
-    string ActorName,
-    string Note,
-    DateTimeOffset OccurredAtUtc);
-
-public sealed record DashboardGovernanceReceipt(
-    Guid GovernanceActivityReceiptId,
-    string TopicId,
-    string CommentId,
-    string DispatchRequestId,
-    string Title,
-    string JurisdictionRepoName,
-    string JurisdictionAgentIdentity,
-    string ActivityKind,
-    string ActorKind,
-    string ActorName,
-    string Note,
     DateTimeOffset OccurredAtUtc);

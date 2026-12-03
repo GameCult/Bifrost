@@ -673,36 +673,4 @@ public sealed class PlatformEndpointsTests : IClassFixture<TestWebApplicationFac
         });
         await dbContext.SaveChangesAsync();
     }
-
-    private sealed class BridgeActionHttpResult
-    {
-        public Guid Id { get; init; }
-
-        public string Status { get; init; } = string.Empty;
-    }
-
-    private sealed class AgentDispatchRunHttpResult
-    {
-        public Guid Id { get; init; }
-
-        public string Status { get; init; } = string.Empty;
-    }
-
-    private sealed class AgentTransportReceiptHttpResult
-    {
-        public Guid Id { get; init; }
-
-        public string RequestId { get; init; } = string.Empty;
-
-        public string ActivityKind { get; init; } = string.Empty;
-    }
-
-    private sealed class GovernanceActivityReceiptHttpResult
-    {
-        public Guid Id { get; init; }
-
-        public string TopicId { get; init; } = string.Empty;
-
-        public string ActivityKind { get; init; } = string.Empty;
-    }
 }
