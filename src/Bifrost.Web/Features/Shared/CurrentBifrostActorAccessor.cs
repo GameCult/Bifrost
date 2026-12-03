@@ -46,7 +46,7 @@ public sealed class CurrentBifrostActorAccessor(
         }
 
         // One credential names one row: identity first, then Heimdall id, then GitHub id; the first hit wins. Two rows matching
-        // one principal (a merge can leave a login on either side) must never throw or pick by luck.
+        // one principal must never throw or pick by luck.
         var accounts = dbContext.UserAccounts
             .AsNoTracking()
             .Include(x => x.MemberProfile)

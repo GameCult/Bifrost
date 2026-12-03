@@ -275,7 +275,7 @@ No such publisher or witness exists; Bifrost has no `.cc` export for accounts to
 - The Matrix effector for grants, leave and erase does not exist, and no credential for it is provisioned.
 - Synapse cannot cap what a guest does per user; room-creation and invite limits are global (unverified: I did not
   read the live Synapse config).
-- Heimdall has no erase path (re-checked at `afa1b74`: no account-delete or unlink route in `src`, and `docs/answer-collector-consent.md`, merged as Heimdall PR #6, redacts by exit and says nothing of guests). Bifrost and Heimdall disagree on provider lists today.
+- Heimdall has no erase path (re-checked at `afa1b74`: no account-delete or unlink route in `src`, and `docs/answer-collector-consent.md`, merged as Heimdall PR #6, redacts by exit and says nothing of guests).
 - No `.cc` witness or CultMesh publisher for accounts or receipts. Bifrost's account state is Postgres only.
 - Matrix id shape (`@<identity>:<server>`) depends on MAS importing `preferred_username` as localpart; the OIDC doc
   says so, I did not check the deployed MAS.

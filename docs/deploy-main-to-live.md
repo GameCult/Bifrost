@@ -275,9 +275,7 @@ DELETE FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261127120000_AddCha
 COMMIT;
 ```
 
-Then point `/srv/bifrost/app/current` at the previous release and start it, as in Rollback. Go **only this far**: the same release
-also brings `AddAccountMergeSaga`, whose `Down` refuses while any merge row exists, so never roll
-the schema back past `20261114140000_AddAccountMergeNoticeAcks` once a merge has been made.
+Then point `/srv/bifrost/app/current` at the previous release and start it, as in Rollback. Note: `20261203120000_DropAccountMergeTables` is a one-way teardown migration (`Down` throws `NotSupportedException`) once applied.
 
 ## What this plan does not do
 
