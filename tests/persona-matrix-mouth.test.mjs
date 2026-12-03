@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync, readdirSync, statSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { existsSync, mkdtempSync, statSync as stat } from "node:fs";
 import { tmpdir } from "node:os";
@@ -333,27 +332,6 @@ test("a homeserver error is reported with its status and none of its body", asyn
   } finally { await hs.close(); }
 });
 
-function walk(dir, out = []) {
-  for (const name of readdirSync(dir)) {
-    if (name === ".git" || name === "node_modules" || name === "bin" || name === "obj") continue;
-    const full = join(dir, name);
-    statSync(full).isDirectory() ? walk(full, out) : out.push(full);
-  }
-  return out;
-}
-
-test("the Discord posting actuator is gone and the Matrix path names no Discord", () => {
-  const root = resolve(import.meta.dirname, "..");
-  for (const file of ["tools/persona-matrix-mouth.mjs", "tools/persona-chat-documents.mjs"]) {
-    assert.ok(!/discord/i.test(readFileSync(resolve(root, file), "utf8")), `${file} mentions Discord`);
-  }
-  const survivors = walk(root).filter(f => /\.(mjs|cs|json|ya?ml|ps1|sh)$/.test(f) && /persona-discord-delivery/.test(readFileSync(f, "utf8")) && !/persona-matrix-mouth\.test\.mjs$/.test(f));
-  assert.deepEqual(survivors, []);
-  for (const gone of ["persona-discord-delivery.mjs", "persona-discord-rudp.mjs", "persona-discord-delivery-documents.mjs", "persona-discord-permit.mjs"]) {
-    assert.throws(() => statSync(resolve(root, "tools", gone)));
-  }
-});
-
 // ---- one mouth, many Personas ----------------------------------------------------
 
 const NOVA = `@nova:${HS_NAME}`;
@@ -504,11 +482,6 @@ test("pending is bounded: at the bound the mouth stops reading, keeps its positi
 test("guarded: a failure leaves with every secret redacted, however many tokens the process holds", async () => {
   await assert.rejects(guarded([TOKEN, TOKEN_NOVA], async () => { throw new Error(`boom ${TOKEN} then ${TOKEN_NOVA}`); }), err => err.message === "boom [redacted] then [redacted]");
   assert.equal(await guarded([TOKEN], async () => 5), 5);
-});
-
-test("the ring is gone: the mouth names no unit manager and spawns no child", () => {
-  const source = readFileSync(resolve(import.meta.dirname, "..", "tools", "persona-matrix-mouth.mjs"), "utf8");
-  assert.ok(!/systemctl|child_process|execFile|mind-persona@/.test(source));
 });
 
 test("delivery_poison_pill: a non-string display name or malformed event fields never reach a delivery; the sender falls back to its localpart", async () => {

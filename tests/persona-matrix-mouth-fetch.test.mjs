@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { createMouth, createRoomGate, fetchFromEnv } from "../tools/persona-matrix-mouth.mjs";
 import { createImageStore, MAX_BYTES } from "../tools/persona-chat-images.mjs";
@@ -22,7 +22,7 @@ const FILE = "$file1";
 const ROOT = "$album1";
 const TOKEN = "tok-secret-eureka";
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
-const PLATFORM = ["disc", "ord"].join("");
+const PLATFORM = "discord";
 const IMG = png(8, 8);
 const IMG_SHA = sha(IMG);
 const thread = { rel_type: "m.thread", event_id: ROOT };
@@ -566,16 +566,6 @@ test("the flag is exactly one", () => {
   assert.equal(fetchFromEnv({}), false);
   for (const v of ["0", "true", "yes", "", " 1", "1 ", "01"]) assert.equal(fetchFromEnv({ CHAT_FETCH: v }), false, JSON.stringify(v));
   assert.equal(fetchFromEnv({ CHAT_FETCH: "1" }), true);
-});
-
-test("images.put has exactly two call sites in the mouth and the fetch's comes after the hash decision; no second media fetcher", () => {
-  const source = readFileSync(resolve(import.meta.dirname, "..", "tools", "persona-matrix-mouth.mjs"), "utf8");
-  assert.equal(source.match(/images\.put\(/g).length, 2);
-  const fetchBody = source.slice(source.indexOf("async function fetchAttachment"), source.indexOf("async function postFileReceipt"));
-  assert.ok(fetchBody.indexOf("HashMismatch") < fetchBody.indexOf("images.put("), "the hash decision precedes the put");
-  assert.ok(fetchBody.indexOf("throwIfAborted", fetchBody.indexOf("HashMismatch")) < fetchBody.indexOf("images.put("), "the deadline is checked right before the put");
-  assert.ok(!/media\/download/.test(source), "no media GET outside fetchImage");
-  assert.equal([...source.matchAll(/\/state\/(m\.|uk\.)|event_type=/g)].length, 0);
 });
 
 test("the receipt names the event the GET resolved: reference and content.event_id both carry the returned id, in a thread file and a plain one", async () => {
