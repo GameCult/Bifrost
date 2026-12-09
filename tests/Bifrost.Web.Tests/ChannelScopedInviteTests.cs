@@ -309,8 +309,9 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
             token = minted;
         }
 
-        // Open the invite link so POST /invite sets the cookie and returnUrl -> /invite/accepted?room=rtd
+        // Open the invite link as an anonymous visitor so POST /invite sets the cookie and returnUrl -> /invite/accepted?room=rtd
         using var client = host.NewClient();
+        client.DefaultRequestHeaders.Add("X-Test-Anonymous", "true");
         using var opened = await client.OpenInviteAsync(token);
         Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
         var signInLocation = opened.Headers.Location!.OriginalString;

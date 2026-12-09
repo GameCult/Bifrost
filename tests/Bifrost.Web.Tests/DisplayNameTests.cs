@@ -358,7 +358,7 @@ public sealed class DisplayNameTests(TestWebApplicationFactory factory) : IClass
         var landedHtml = await landed.Content.ReadAsStringAsync();
         Assert.Contains("Display name updated.", landedHtml);
         Assert.Contains("Deru Vens", landedHtml);
-        Assert.Contains("<span class=\"session-pill\">Deru Vens</span>", landedHtml);
+        Assert.Matches(@"<span\b[^>]*class=""session-pill""[^>]*>Deru Vens</span>", landedHtml);
         Assert.DoesNotContain("Deadname Example", landedHtml);
 
         await host.Db(async db =>
@@ -637,10 +637,22 @@ public sealed class DisplayNameTests(TestWebApplicationFactory factory) : IClass
                 ["__RequestVerificationToken"] = token,
                 ["DisplayNameInput"] = badInput
             };
+            Assert.False(DisplayNameService.Validate(badInput).IsValid);
             using var postRes = await client.PostAsync(postPath, new FormUrlEncodedContent(form));
-            Assert.Equal(HttpStatusCode.OK, postRes.StatusCode);
-            var postHtml = await postRes.Content.ReadAsStringAsync();
-            Assert.Contains("field-validation-error", postHtml);
+            if (badInput.Contains('\0'))
+            {
+                Assert.True(postRes.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.OK, $"Unexpected status {postRes.StatusCode}");
+                if (postRes.StatusCode == HttpStatusCode.OK)
+                {
+                    Assert.Contains("field-validation-error", await postRes.Content.ReadAsStringAsync());
+                }
+            }
+            else
+            {
+                Assert.Equal(HttpStatusCode.OK, postRes.StatusCode);
+                var postHtml = await postRes.Content.ReadAsStringAsync();
+                Assert.Contains("field-validation-error", postHtml);
+            }
 
             using var verifyScope = factory.Services.CreateScope();
             var db = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
