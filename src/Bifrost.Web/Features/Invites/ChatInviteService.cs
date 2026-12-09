@@ -11,11 +11,19 @@ using Microsoft.Extensions.Options;
 
 namespace Bifrost.Web.Features.Invites;
 
+public enum InviteRedemptionOutcome
+{
+    InvalidOrExpired,
+    Suspended,
+    AlreadyEntitled,
+    Redeemed
+}
+
 /// <summary>
 /// The one owner of chat invites. An operator mints an unscoped or channel-scoped, single-use or multi-use link
-/// (<see cref="MintAsync"/>; the payment ledger will mint the same record), a visitor who opens it carries the token
-/// in a short cookie through sign-in, and every sign-in path ends in <see cref="RedeemCarriedAsync"/>, which spends
-/// the invite onto the signed-in account. Only the SHA-256 of the token is stored.
+/// (<see cref="MintAsync"/>; the payment ledger will mint the same record). An anonymous visitor carries the token
+/// in a short cookie through sign-in and spends it via <see cref="RedeemCarriedAsync"/>; an already-signed-in visitor
+/// redeems directly via <see cref="RedeemDirectAsync"/>. Only the SHA-256 of the token is stored.
 /// </summary>
 public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailService audit, TimeProvider time, IOptions<BifrostHostOptions> host)
 {
@@ -34,10 +42,9 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
     public static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 
     /// <summary>
-    /// Normalizes an optional channel alias (e.g. "#RTD" -> "rtd"). Returns null for null/whitespace;
-    /// throws <see cref="ArgumentException"/> if non-empty and not a valid 1-64 character lowercase slug.
+    /// Normalizes an optional channel alias (e.g. "#RTD" -> "rtd"), returning null for null/whitespace or invalid aliases.
     /// </summary>
-    public static string? NormalizeRoomAlias(string? raw)
+    public static string? TryNormalizeRoomAlias(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -51,12 +58,36 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
         }
 
         var normalized = trimmed.ToLowerInvariant();
-        if (!RoomAliasPattern().IsMatch(normalized))
+        return RoomAliasPattern().IsMatch(normalized) ? normalized : null;
+    }
+
+    /// <summary>
+    /// Normalizes an optional channel alias (e.g. "#RTD" -> "rtd"). Returns null for null/whitespace;
+    /// throws <see cref="ArgumentException"/> if non-empty and not a valid 1-64 character lowercase slug.
+    /// </summary>
+    public static string? NormalizeRoomAlias(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
         {
-            throw new ArgumentException("Room alias must be 1-64 characters matching ^[a-z0-9][a-z0-9._-]{0,63}$.", nameof(raw));
+            return null;
         }
 
-        return normalized;
+        return TryNormalizeRoomAlias(raw)
+            ?? throw new ArgumentException("Room alias must be 1-64 characters matching ^[a-z0-9][a-z0-9._-]{0,63}$.", nameof(raw));
+    }
+
+    /// <summary>
+    /// Single authority for building the Matrix chat target URL for an optional room alias.
+    /// </summary>
+    public static string ChatTargetUrl(string? chatBaseUrl, string? roomAlias)
+    {
+        var baseUrl = string.IsNullOrWhiteSpace(chatBaseUrl)
+            ? "https://chat.gamecult.org"
+            : chatBaseUrl.Trim();
+        var normalizedRoom = TryNormalizeRoomAlias(roomAlias);
+        return normalizedRoom is null
+            ? baseUrl
+            : $"{baseUrl.TrimEnd('/')}/#/home/%23{Uri.EscapeDataString(normalizedRoom)}%3Agamecult.org/";
     }
 
     /// <summary>Mints a single-use unscoped chat invite with the default 14-day lifetime.</summary>
@@ -162,11 +193,16 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
     public void Carry(HttpContext http, string token) =>
         http.Response.Cookies.Append(CookieName, token, CookieOptions(CookieLifetime));
 
+    public void ClearCarry(HttpContext http)
+    {
+        if (http.Request.Cookies.ContainsKey(CookieName))
+        {
+            http.Response.Cookies.Delete(CookieName, CookieOptions(null));
+        }
+    }
+
     /// <summary>
-    /// The one redemption, called after every sign-in. A request carrying the cookie spends the invite onto this account and
-    /// clears the cookie. Accounts that already hold the offered standing (or unscoped/Estate standing) keep the invite unspent.
-    /// On relational Postgres, multi-use increments execute atomically in SQL inside a transaction; single-use and non-relational
-    /// paths use optimistic concurrency with retry, and duplicate live room grants are absorbed idempotently.
+    /// Called after every sign-in. A request carrying the cookie clears it and delegates to <see cref="RedeemDirectAsync"/>.
     /// </summary>
     public async Task RedeemCarriedAsync(HttpContext http, Guid accountId, CancellationToken cancellationToken)
     {
@@ -176,6 +212,23 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
         }
 
         http.Response.Cookies.Delete(CookieName, CookieOptions(null));
+        await RedeemDirectAsync(accountId, token, cancellationToken);
+    }
+
+    /// <summary>
+    /// The one redemption engine. Spends the invite onto <paramref name="accountId"/> when the invite is live and
+    /// the account does not already hold the offered standing. Accounts that already hold the offered standing (or
+    /// unscoped/Estate standing) keep the invite unspent. On relational Postgres, multi-use increments execute
+    /// atomically in SQL inside a transaction; single-use and non-relational paths use optimistic concurrency with
+    /// retry, and duplicate live room grants are absorbed idempotently.
+    /// </summary>
+    public async Task<InviteRedemptionOutcome> RedeemDirectAsync(Guid accountId, string token, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            return InviteRedemptionOutcome.InvalidOrExpired;
+        }
+
         var hash = Hash(token);
         const int maxAttempts = 8;
 
@@ -189,30 +242,23 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
                 .SingleOrDefaultAsync(x => x.Id == accountId, cancellationToken);
             if (invite is null || account is null || !IsLive(invite, now))
             {
-                return;
+                return InviteRedemptionOutcome.InvalidOrExpired;
             }
 
             var entitlements = await ChatEntitlements.ResolveAsync(db, account, cancellationToken);
             if (entitlements.Status == "suspended")
             {
-                return;
+                return InviteRedemptionOutcome.Suspended;
             }
 
-            if (invite.RoomAlias is null)
-            {
-                if (entitlements.UnscopedChatInvite || entitlements.Estates.Count > 0)
-                {
-                    return;
-                }
-            }
-            else
-            {
-                if (entitlements.UnscopedChatInvite
+            var alreadyEntitled = invite.RoomAlias is null
+                ? entitlements.UnscopedChatInvite || entitlements.Estates.Count > 0
+                : entitlements.UnscopedChatInvite
                     || entitlements.Estates.Count > 0
-                    || entitlements.Rooms.Contains(invite.RoomAlias, StringComparer.Ordinal))
-                {
-                    return;
-                }
+                    || entitlements.Rooms.Contains(invite.RoomAlias, StringComparer.Ordinal);
+            if (alreadyEntitled)
+            {
+                return InviteRedemptionOutcome.AlreadyEntitled;
             }
 
             if (db.Database.IsRelational() && invite.MaxUses != 1)
@@ -230,7 +276,7 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
                 if (affected == 0)
                 {
                     await tx.RollbackAsync(cancellationToken);
-                    return;
+                    return InviteRedemptionOutcome.InvalidOrExpired;
                 }
 
                 var (action, detail) = StageRedemption(invite, account, now, updateInviteRow: false);
@@ -238,13 +284,13 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
                 {
                     await audit.RecordAsync(account.Id, EntityType, invite.Id, action, detail, cancellationToken);
                     await tx.CommitAsync(cancellationToken);
-                    return;
+                    return InviteRedemptionOutcome.Redeemed;
                 }
                 catch (DbUpdateException error) when (IsLiveGrantUniqueViolation(error))
                 {
                     await tx.RollbackAsync(cancellationToken);
                     db.ChangeTracker.Clear();
-                    return;
+                    return InviteRedemptionOutcome.AlreadyEntitled;
                 }
             }
 
@@ -252,7 +298,7 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
             try
             {
                 await audit.RecordAsync(account.Id, EntityType, invite.Id, auditAction, auditDetail, cancellationToken);
-                return;
+                return InviteRedemptionOutcome.Redeemed;
             }
             catch (DbUpdateConcurrencyException)
             {
@@ -260,15 +306,17 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
                 db.ChangeTracker.Clear();
                 if (singleUse)
                 {
-                    return;
+                    return InviteRedemptionOutcome.InvalidOrExpired;
                 }
             }
             catch (DbUpdateException error) when (IsLiveGrantUniqueViolation(error))
             {
                 db.ChangeTracker.Clear();
-                return;
+                return InviteRedemptionOutcome.AlreadyEntitled;
             }
         }
+
+        return InviteRedemptionOutcome.InvalidOrExpired;
     }
 
     private (string Action, string Detail) StageRedemption(

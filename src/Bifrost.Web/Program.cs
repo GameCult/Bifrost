@@ -395,7 +395,13 @@ app.MapGet("/invite", (HttpContext httpContext) =>
 
 // The post is refused cross-site by RequestOriginGuard (no antiforgery cookie exists for a visitor, so a foreign page could otherwise plant
 // its own invite in this browser), and its body is capped to what a token needs before any of it is read.
-app.MapPost("/invite", async (HttpContext httpContext, Bifrost.Web.Features.Invites.ChatInviteService invites, IOptions<BifrostHostOptions> hostOptions, CancellationToken cancellationToken) =>
+app.MapPost("/invite", async (
+    HttpContext httpContext,
+    Bifrost.Web.Features.Invites.ChatInviteService invites,
+    ICurrentBifrostActorAccessor actorAccessor,
+    IOptions<BifrostHostOptions> hostOptions,
+    IOptions<InternalChatOptions> internalChatOptions,
+    CancellationToken cancellationToken) =>
 {
     httpContext.Response.Headers.CacheControl = "no-store";
     httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
@@ -425,16 +431,36 @@ app.MapPost("/invite", async (HttpContext httpContext, Bifrost.Web.Features.Invi
         return Results.Text("Too large.", statusCode: StatusCodes.Status413PayloadTooLarge);
     }
 
+    static IResult InvalidInviteResult() => Results.Content(
+        """
+        <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Invite - Bifrost</title></head>
+        <body><main><h1>This link is not valid</h1></main></body></html>
+        """,
+        "text/html; charset=utf-8",
+        statusCode: StatusCodes.Status404NotFound);
+
     var invite = token.Length is 0 or > 200 ? null : await invites.FindLiveAsync(token, cancellationToken);
     if (invite is null)
     {
-        return Results.Content(
-            """
-            <!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Invite - Bifrost</title></head>
-            <body><main><h1>This link is not valid</h1></main></body></html>
-            """,
-            "text/html; charset=utf-8",
-            statusCode: StatusCodes.Status404NotFound);
+        return InvalidInviteResult();
+    }
+
+    var actor = await actorAccessor.GetAsync(cancellationToken);
+    if (actor.IsAuthenticated && actor.UserAccount is { } account)
+    {
+        invites.ClearCarry(httpContext);
+        var outcome = await invites.RedeemDirectAsync(account.Id, token, cancellationToken);
+        return outcome switch
+        {
+            InviteRedemptionOutcome.AlreadyEntitled => Results.Redirect(
+                ChatInviteService.ChatTargetUrl(internalChatOptions.Value.ChatBaseUrl, invite.RoomAlias)),
+            InviteRedemptionOutcome.Redeemed => Results.Redirect(
+                invite.RoomAlias is { Length: > 0 } redeemedRoom
+                    ? $"/invite/accepted?room={Uri.EscapeDataString(redeemedRoom)}"
+                    : "/invite/accepted"),
+            InviteRedemptionOutcome.Suspended => Results.Redirect("/Membership/Status"),
+            _ => InvalidInviteResult()
+        };
     }
 
     invites.Carry(httpContext, token);

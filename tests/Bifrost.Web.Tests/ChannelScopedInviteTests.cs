@@ -23,12 +23,33 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
 {
     private static readonly Regex Link = new("https://localhost/invite#([A-Za-z0-9_-]+)", RegexOptions.Compiled);
 
-    private HttpClient Client() => factory.CreateClient(new WebApplicationFactoryClientOptions
+    private HttpClient Client(string? bifrostIdentity = null, bool anonymous = false)
     {
-        AllowAutoRedirect = false,
-        BaseAddress = new Uri("https://localhost"),
-        HandleCookies = true
-    });
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            AllowAutoRedirect = false,
+            BaseAddress = new Uri("https://localhost"),
+            HandleCookies = true
+        });
+        if (anonymous)
+        {
+            client.DefaultRequestHeaders.Add("X-Test-Anonymous", "true");
+        }
+        else if (bifrostIdentity is not null)
+        {
+            client.DefaultRequestHeaders.Add("X-Test-Bifrost-Identity", bifrostIdentity);
+        }
+
+        return client;
+    }
+
+    private static void AssertNoInviteCookie(HttpResponseMessage response)
+    {
+        if (response.Headers.TryGetValues("Set-Cookie", out var cookies))
+        {
+            Assert.DoesNotContain(cookies, x => x.StartsWith(ChatInviteService.CookieName + "=", StringComparison.Ordinal));
+        }
+    }
 
     [Theory]
     [InlineData(null, null)]
@@ -251,7 +272,7 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
         Assert.Contains("Channel alias must be", await badRoom.Content.ReadAsStringAsync());
 
         // POST /invite redirects to sign-in with returnUrl=/invite/accepted?room=rtd
-        var visitor = Client();
+        var visitor = Client(anonymous: true);
         using var opened = await visitor.OpenInviteAsync(token);
         Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
         Assert.Equal("/auth/sign-in?returnUrl=%2Finvite%2Faccepted%3Froom%3Drtd", opened.Headers.Location!.OriginalString);
@@ -411,6 +432,290 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
         Assert.Null(reloadedChannel.RedeemedAtUtc);
 
         Assert.False(await db.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == account.Id));
+    }
+
+    [Fact]
+    public async Task Signed_in_active_member_opening_channel_invite_shortcuts_to_room_without_cookie_or_use_burn()
+    {
+        var identity = $"active-rtd-{Guid.NewGuid():N}"[..20];
+        Guid accountId;
+        Guid inviteId;
+        string token;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var now = DateTimeOffset.UtcNow;
+
+            var account = new UserAccount
+            {
+                BifrostIdentity = identity,
+                NormalizedBifrostIdentity = identity,
+                DisplayName = "Active Member",
+                CreatedAtUtc = now,
+                LastSeenAtUtc = now,
+                Membership = new Bifrost.Web.Domain.Membership
+                {
+                    Status = MembershipStatus.Active,
+                    ApprovedAtUtc = now,
+                    CreatedAtUtc = now
+                }
+            };
+            db.UserAccounts.Add(account);
+            await db.SaveChangesAsync();
+            accountId = account.Id;
+
+            var (invite, minted) = await invites.MintAsync(Guid.NewGuid(), "rtd active shortcut", "rtd", maxUses: null, lifetime: null, CancellationToken.None);
+            inviteId = invite.Id;
+            token = minted;
+        }
+
+        using var client = Client(bifrostIdentity: identity);
+        using var response = await client.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Equal("https://chat.gamecult.org/#/home/%23rtd%3Agamecult.org/", response.Headers.Location!.OriginalString);
+        AssertNoInviteCookie(response);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+        var row = await verifyDb.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId);
+        Assert.Equal(0, row.UseCount);
+        Assert.False(await verifyDb.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == accountId));
+    }
+
+    [Fact]
+    public async Task Signed_in_active_member_opening_unscoped_invite_shortcuts_to_chat_without_cookie_or_use_burn()
+    {
+        var identity = $"active-glb-{Guid.NewGuid():N}"[..20];
+        Guid inviteId;
+        string token;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var now = DateTimeOffset.UtcNow;
+
+            var account = new UserAccount
+            {
+                BifrostIdentity = identity,
+                NormalizedBifrostIdentity = identity,
+                DisplayName = "Active Unscoped",
+                CreatedAtUtc = now,
+                LastSeenAtUtc = now,
+                Membership = new Bifrost.Web.Domain.Membership
+                {
+                    Status = MembershipStatus.Active,
+                    ApprovedAtUtc = now,
+                    CreatedAtUtc = now
+                }
+            };
+            db.UserAccounts.Add(account);
+            await db.SaveChangesAsync();
+
+            var (invite, minted) = await invites.MintAsync(Guid.NewGuid(), "global active shortcut", CancellationToken.None);
+            inviteId = invite.Id;
+            token = minted;
+        }
+
+        using var client = Client(bifrostIdentity: identity);
+        using var response = await client.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Equal("https://chat.gamecult.org", response.Headers.Location!.OriginalString);
+        AssertNoInviteCookie(response);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+        var row = await verifyDb.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId);
+        Assert.Equal(0, row.UseCount);
+        Assert.Null(row.RedeemedAtUtc);
+    }
+
+    [Fact]
+    public async Task Signed_in_user_already_holding_live_room_grant_shortcuts_to_room_without_cookie_or_use_burn()
+    {
+        var identity = $"has-rtd-{Guid.NewGuid():N}"[..20];
+        Guid inviteId;
+        string token;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var now = DateTimeOffset.UtcNow;
+
+            var account = new UserAccount
+            {
+                BifrostIdentity = identity,
+                NormalizedBifrostIdentity = identity,
+                DisplayName = "Existing Grant User",
+                CreatedAtUtc = now,
+                LastSeenAtUtc = now,
+                Membership = new Bifrost.Web.Domain.Membership
+                {
+                    Status = MembershipStatus.Authenticated,
+                    CreatedAtUtc = now
+                }
+            };
+            db.UserAccounts.Add(account);
+            db.ChatRoomGrants.Add(new ChatRoomGrant
+            {
+                UserAccountId = account.Id,
+                RoomAlias = "rtd",
+                GrantedAtUtc = now
+            });
+            await db.SaveChangesAsync();
+
+            var (invite, minted) = await invites.MintAsync(Guid.NewGuid(), "rtd existing grant", "rtd", maxUses: null, lifetime: null, CancellationToken.None);
+            inviteId = invite.Id;
+            token = minted;
+        }
+
+        using var client = Client(bifrostIdentity: identity);
+        using var response = await client.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Equal("https://chat.gamecult.org/#/home/%23rtd%3Agamecult.org/", response.Headers.Location!.OriginalString);
+        AssertNoInviteCookie(response);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+        var row = await verifyDb.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId);
+        Assert.Equal(0, row.UseCount);
+    }
+
+    [Fact]
+    public async Task Signed_in_user_without_room_grant_redeems_directly_then_shortcuts_on_second_click()
+    {
+        var identity = $"need-rtd-{Guid.NewGuid():N}"[..20];
+        Guid accountId;
+        Guid inviteId;
+        string token;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var now = DateTimeOffset.UtcNow;
+
+            var account = new UserAccount
+            {
+                BifrostIdentity = identity,
+                NormalizedBifrostIdentity = identity,
+                DisplayName = "Needs RTD Grant",
+                CreatedAtUtc = now,
+                LastSeenAtUtc = now,
+                Membership = new Bifrost.Web.Domain.Membership
+                {
+                    Status = MembershipStatus.Authenticated,
+                    CreatedAtUtc = now
+                }
+            };
+            db.UserAccounts.Add(account);
+            await db.SaveChangesAsync();
+            accountId = account.Id;
+
+            var (invite, minted) = await invites.MintAsync(Guid.NewGuid(), "rtd direct redeem", "rtd", maxUses: null, lifetime: null, CancellationToken.None);
+            inviteId = invite.Id;
+            token = minted;
+        }
+
+        using var client = Client(bifrostIdentity: identity);
+
+        // First click: redeems directly, skips /auth/sign-in, no invite cookie, lands on /invite/accepted?room=rtd.
+        using var first = await client.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, first.StatusCode);
+        Assert.Equal("/invite/accepted?room=rtd", first.Headers.Location!.OriginalString);
+        AssertNoInviteCookie(first);
+
+        using (var verifyScope = factory.Services.CreateScope())
+        {
+            var verifyDb = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var row = await verifyDb.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId);
+            Assert.Equal(1, row.UseCount);
+            var grant = Assert.Single(await verifyDb.ChatRoomGrants.AsNoTracking().Where(x => x.UserAccountId == accountId).ToListAsync());
+            Assert.Equal("rtd", grant.RoomAlias);
+            Assert.Null(grant.RevokedAtUtc);
+            Assert.True(await verifyDb.AuditEvents.AsNoTracking().AnyAsync(
+                x => x.EntityId == inviteId && x.Action == "chat.room_grant.granted" && x.ActorUserAccountId == accountId));
+        }
+
+        // Second click: already entitled -> 302 straight to Matrix room, UseCount stays 1, no invite cookie.
+        using var second = await client.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, second.StatusCode);
+        Assert.Equal("https://chat.gamecult.org/#/home/%23rtd%3Agamecult.org/", second.Headers.Location!.OriginalString);
+        AssertNoInviteCookie(second);
+
+        using (var verifyScope = factory.Services.CreateScope())
+        {
+            var verifyDb = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var row = await verifyDb.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId);
+            Assert.Equal(1, row.UseCount);
+        }
+    }
+
+    [Fact]
+    public async Task Signed_in_suspended_user_opening_channel_invite_redirects_to_status_without_cookie_or_use_burn()
+    {
+        var identity = $"susp-rtd-{Guid.NewGuid():N}"[..20];
+        Guid accountId;
+        Guid inviteId;
+        string token;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var now = DateTimeOffset.UtcNow;
+
+            var account = new UserAccount
+            {
+                BifrostIdentity = identity,
+                NormalizedBifrostIdentity = identity,
+                DisplayName = "Suspended Visitor",
+                CreatedAtUtc = now,
+                LastSeenAtUtc = now,
+                Membership = new Bifrost.Web.Domain.Membership
+                {
+                    Status = MembershipStatus.Suspended,
+                    CreatedAtUtc = now
+                }
+            };
+            db.UserAccounts.Add(account);
+            await db.SaveChangesAsync();
+            accountId = account.Id;
+
+            var (invite, minted) = await invites.MintAsync(Guid.NewGuid(), "rtd suspended", "rtd", maxUses: null, lifetime: null, CancellationToken.None);
+            inviteId = invite.Id;
+            token = minted;
+        }
+
+        using var client = Client(bifrostIdentity: identity);
+        using var response = await client.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Equal("/Membership/Status", response.Headers.Location!.OriginalString);
+        AssertNoInviteCookie(response);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+        var row = await verifyDb.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId);
+        Assert.Equal(0, row.UseCount);
+        Assert.False(await verifyDb.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == accountId));
+    }
+
+    [Fact]
+    public async Task Anonymous_visitor_opening_channel_invite_sets_cookie_and_redirects_to_sign_in()
+    {
+        string token;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var (_, minted) = await invites.MintAsync(Guid.NewGuid(), "rtd anon", "rtd", maxUses: null, lifetime: null, CancellationToken.None);
+            token = minted;
+        }
+
+        using var visitor = Client(anonymous: true);
+        using var response = await visitor.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Equal("/auth/sign-in?returnUrl=%2Finvite%2Faccepted%3Froom%3Drtd", response.Headers.Location!.OriginalString);
+        Assert.Contains(
+            response.Headers.GetValues("Set-Cookie"),
+            x => x.StartsWith(ChatInviteService.CookieName + "=", StringComparison.Ordinal));
     }
 }
 

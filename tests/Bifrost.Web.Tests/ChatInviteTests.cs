@@ -159,6 +159,7 @@ public sealed class ChatInviteMintTests(TestWebApplicationFactory factory) : ICl
         var token = Link.Match(await minted.Content.ReadAsStringAsync()).Groups[1].Value;
 
         var visitor = Client();
+        visitor.DefaultRequestHeaders.Add("X-Test-Anonymous", "true");
         var plain = await (await visitor.GetAsync("/auth/sign-in?returnUrl=%2F")).Content.ReadAsStringAsync();
         Assert.Contains("provider=github", plain);
 
@@ -282,7 +283,12 @@ public static class InviteRequests
 /// <summary>POST /invite plants a cookie, so a foreign page must not be able to make the post, and the body is only as big as a token.</summary>
 public sealed class ChatInvitePostTests(TestWebApplicationFactory factory) : IClassFixture<TestWebApplicationFactory>
 {
-    private HttpClient Client() => factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, BaseAddress = new Uri("https://localhost"), HandleCookies = false });
+    private HttpClient Client()
+    {
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, BaseAddress = new Uri("https://localhost"), HandleCookies = false });
+        client.DefaultRequestHeaders.Add("X-Test-Anonymous", "true");
+        return client;
+    }
 
     private async Task<string> MintAsync()
     {

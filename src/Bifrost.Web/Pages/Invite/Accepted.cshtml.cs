@@ -77,29 +77,7 @@ public sealed class AcceptedModel(
 
     private void PopulateRoomAndCta(string? rawRoom)
     {
-        RoomAlias = TryNormalizeRoom(rawRoom);
-        var chatBaseUrl = string.IsNullOrWhiteSpace(internalChatOptions.Value.ChatBaseUrl)
-            ? "https://chat.gamecult.org"
-            : internalChatOptions.Value.ChatBaseUrl.Trim();
-        CtaUrl = RoomAlias is null
-            ? chatBaseUrl
-            : $"{chatBaseUrl.TrimEnd('/')}/#/home/%23{Uri.EscapeDataString(RoomAlias)}%3Agamecult.org/";
-    }
-
-    private static string? TryNormalizeRoom(string? rawRoom)
-    {
-        if (string.IsNullOrWhiteSpace(rawRoom))
-        {
-            return null;
-        }
-
-        try
-        {
-            return ChatInviteService.NormalizeRoomAlias(rawRoom);
-        }
-        catch (ArgumentException)
-        {
-            return null;
-        }
+        RoomAlias = ChatInviteService.TryNormalizeRoomAlias(rawRoom);
+        CtaUrl = ChatInviteService.ChatTargetUrl(internalChatOptions.Value.ChatBaseUrl, RoomAlias);
     }
 }
