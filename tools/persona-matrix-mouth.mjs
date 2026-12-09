@@ -90,6 +90,30 @@ const FOLLOW_RING = 200; // recent senders kept per room
 const RESEND_WINDOW_MS = 25 * 60 * 1000; // under the 30 minute minimum Synapse dedupes a txn id
 const MAX_ATTEMPTS = 500; // request ids remembered per mouth; the oldest are forgotten first, which only makes a resend ResendUnknown
 const HEAD_PAGE = 50; // the room head a gated send reads; also the most ids a RoomMoved receipt names
+export const POSE_KEY = "org.gamecult.pose";
+export const SHARED_POSE_SET = new Set(docs.SHARED_POSES);
+export const DEFAULT_POSE_TIMEOUT_MS = 250;
+
+export function createPoseClassifier({ url, fetch: httpFetch = globalThis.fetch, timeoutMs = DEFAULT_POSE_TIMEOUT_MS, log = () => {} } = {}) {
+  if (!url) return async () => "neutral";
+  return async text => {
+    try {
+      const response = await httpFetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      const pose = data?.pose;
+      return SHARED_POSE_SET.has(pose) ? pose : "neutral";
+    } catch (error) {
+      log(`pose classifier unavailable: ${error?.message ?? String(error)}; using neutral`);
+      return "neutral";
+    }
+  };
+}
 
 // The kind of an event for a delivery: an edit (m.replace) and an automated notice (m.notice) are not messages anyone is addressed by.
 const formOf = content => content?.["m.relates_to"]?.rel_type === "m.replace" ? "edit" : content?.msgtype === "m.notice" ? "notice" : "message";
@@ -151,6 +175,7 @@ export function createMouth({
   replyLink = false, // resolve each reply's quoted event into delivery.replyTo (the v4 answer; one more event read per reply to a non-Mind)
   images = null, // this Persona's image store (createImageStore), or null: images stay the typed text line
   isServed = async () => false, // (async) whether a Matrix user id is an account this process speaks for: a Mind is not a person to open a DM with
+  classifyPose = async () => "neutral",
 }) {
   if (!persona || !homeserver || !token || !rooms?.length) throw new Error("persona, homeserver, rooms and token are required");
   const say = message => log(redact(String(message), token));
@@ -758,7 +783,18 @@ export function createMouth({
     if (attempts.size > MAX_ATTEMPTS) attempts.delete(attempts.keys().next().value);
   };
 
-  async function send({ requestId, persona: asked, roomAlias, text, basis, resend = false }) {
+  async function resolvePose(explicitPose, rawText) {
+    if (typeof explicitPose === "string" && docs.POSE_LABEL.test(explicitPose)) return explicitPose;
+    let picked = "neutral";
+    try {
+      picked = await classifyPose(rawText);
+    } catch {
+      return "neutral";
+    }
+    return SHARED_POSE_SET.has(picked) ? picked : "neutral";
+  }
+
+  async function send({ requestId, persona: asked, roomAlias, text, basis, resend = false, pose = null }) {
     const refuse = (refusal, newer = []) => ({ requestId, eventId: null, refusal, newer });
     if (asked !== persona) return refuse("PersonaMismatch");
     if (!(await released())) return refuse("Brake");
@@ -768,6 +804,7 @@ export function createMouth({
       if (!started || unjoined()) await start();
       const roomId = speakableRoomId(roomAlias);
       if (!roomId) return refuse("UnknownRoom");
+      const resolvedPose = await resolvePose(pose, text);
       const result = await gate.run(roomId, async () => {
         if (resend && !vouches(requestId, roomId)) return refuse("ResendUnknown");
         if (basis && !resend) {
@@ -777,7 +814,7 @@ export function createMouth({
         if (!(await released())) return refuse("Brake"); // a brake placed during the gate wait or the head read stops this send
         remember(requestId, roomId);
         putAttempted = true;
-        const sent = await matrix("PUT", `/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(requestId)}`, { msgtype: "m.text", body: text }, API, AbortSignal.timeout(sendTimeoutMs));
+        const sent = await matrix("PUT", `/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(requestId)}`, { msgtype: "m.text", body: text, [POSE_KEY]: resolvedPose }, API, AbortSignal.timeout(sendTimeoutMs));
         return { requestId, eventId: sent.event_id, refusal: null, newer: [] };
       });
       if (result.refusal === null) {
@@ -823,11 +860,12 @@ export function createMouth({
 
   // The first line of an open: the invite is the ask and the room is not end-to-end encrypted, and the line says so.
   // Every line into a room this path created carries the notice until one has gone out (a restart repeats it once at worst).
-  async function putLine(roomId, requestId, text, made) {
+  async function putLine(roomId, requestId, text, made, pose = null) {
+    const resolvedPose = await resolvePose(pose, text);
     return gate.run(roomId, async () => {
       if (!(await released())) return null;
       const body = made && !noticed.has(roomId) ? `${NOT_E2EE}\n\n${text}` : text;
-      const sent = (await matrix("PUT", `/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(requestId)}`, { msgtype: "m.text", body }, API, AbortSignal.timeout(sendTimeoutMs))).event_id;
+      const sent = (await matrix("PUT", `/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(requestId)}`, { msgtype: "m.text", body, [POSE_KEY]: resolvedPose }, API, AbortSignal.timeout(sendTimeoutMs))).event_id;
       if (made) noticed.add(roomId);
       return sent;
     });
@@ -843,7 +881,7 @@ export function createMouth({
     tail.then(done, done);
     return tail;
   }
-  async function openDirectNow({ requestId, persona: asked, userId, text }) {
+  async function openDirectNow({ requestId, persona: asked, userId, text, pose = null }) {
     const answer = (outcome, roomId = null, eventId = null) => { say(`open direct ${requestId}: ${outcome}${roomId ? ` ${roomId}` : ""}`); return { requestId, outcome, roomId, eventId }; };
     if (asked !== persona) return answer("PersonaMismatch");
     if (!(await released())) return answer("Brake");
@@ -861,7 +899,7 @@ export function createMouth({
       const resumed = usable.find(r => r.marker === requestId); // a repeat of this very request after a crash
       const live = resumed ?? usable.find(r => r.theirs === "join");
       if (live) {
-        const eventId = await putLine(live.roomId, requestId, text, live.marker !== null);
+        const eventId = await putLine(live.roomId, requestId, text, live.marker !== null, pose);
         return eventId === null ? answer("Brake") : answer(resumed ? "Opened" : "Existing", live.roomId, eventId);
       }
       const latest = rooms.find(r => ["invite", "leave", "ban"].includes(r.theirs)); // an invite or a decline stands in an encrypted room too
@@ -879,7 +917,7 @@ export function createMouth({
       }
       if (!(await released())) return answer("Brake");
       await matrix("POST", `/rooms/${encodeURIComponent(roomId)}/invite`, { user_id: userId, reason: docs.clip(text, 300) }, API, AbortSignal.timeout(sendTimeoutMs));
-      const eventId = await putLine(roomId, requestId, text, true);
+      const eventId = await putLine(roomId, requestId, text, true, pose);
       if (eventId === null) return answer("Brake");
       touch(); setPresence(true).catch(() => {});
       return answer("Opened", roomId, eventId);
@@ -1128,7 +1166,7 @@ export async function startChatEndpoint({ mouths, runtime, port, connectionKey, 
   const respond = (peer, persona, kind, recordKey, tuple) => server.send(peer, "schema", msgpack.encode(cultnet.encodeCultNetMessageForWire(
     docs.envelope({ kind, recordKey, payload: msgpack.encode(tuple), sourceRuntimeId: runtimeId, sourceAgentId: persona, sourceRole: "bifrost-persona-matrix-mouth" }), "cultnet.schema.v0")));
   const refuseUnknown = (peer, persona) => respond(peer, persona, docs.kinds.refusal, persona, docs.refusalTuple({ persona, refusal: "UnknownPersona" }));
-  const served = [docs.kinds.pendingRequest, docs.kinds.pendingRequestV3, ...(replyLink ? [docs.kinds.pendingRequestV4] : []), docs.kinds.ack, docs.kinds.read, docs.kinds.sendRequest, docs.kinds.sendRequestV2, docs.kinds.sendRequestV3, docs.kinds.openDirectRequest, ...(fetchEnabled ? [docs.kinds.fetchRequest] : [])];
+  const served = [docs.kinds.pendingRequest, docs.kinds.pendingRequestV3, ...(replyLink ? [docs.kinds.pendingRequestV4] : []), docs.kinds.ack, docs.kinds.read, docs.kinds.sendRequest, docs.kinds.sendRequestV2, docs.kinds.sendRequestV3, docs.kinds.sendRequestV4, docs.kinds.openDirectRequest, docs.kinds.openDirectRequestV2, ...(fetchEnabled ? [docs.kinds.fetchRequest] : [])];
   const handle = async ({ peer, channelId, payload }) => {
     try {
       if (channelId !== "schema") throw new Error("chat request arrived on a foreign channel");
@@ -1140,8 +1178,8 @@ export async function startChatEndpoint({ mouths, runtime, port, connectionKey, 
         return respond(peer, who, docs.kinds.refusal, who, docs.refusalTuple({ persona: who, refusal: "UnknownKind" }));
       }
       const tuple = msgpack.decode(document.payload);
-      if (document.schemaId === docs.kinds.openDirectRequest) {
-        const request = docs.parseOpenDirectRequest(tuple);
+      if (document.schemaId === docs.kinds.openDirectRequest || document.schemaId === docs.kinds.openDirectRequestV2) {
+        const request = document.schemaId === docs.kinds.openDirectRequestV2 ? docs.parseOpenDirectRequestV2(tuple) : docs.parseOpenDirectRequest(tuple);
         const mouth = mouths.get(request.persona);
         const receipt = mouth ? await mouth.openDirect(request) : { requestId: request.requestId, outcome: "UnknownPersona", roomId: null, eventId: null };
         respond(peer, request.persona, docs.kinds.openDirectReceipt, receipt.requestId, docs.openDirectReceiptTuple(receipt));
@@ -1169,9 +1207,10 @@ export async function startChatEndpoint({ mouths, runtime, port, connectionKey, 
         if (!mouth) return refuseUnknown(peer, request.persona);
         mouth.read(request).catch(error => log(`read report failed: ${error?.message ?? error}`)); // the peer's next request does not wait on Matrix
       } else {
-        const v3 = document.schemaId === docs.kinds.sendRequestV3;
-        const v2 = v3 || document.schemaId === docs.kinds.sendRequestV2; // v3 is answered with the v2 receipt
-        const request = v3 ? docs.parseSendRequestV3(tuple) : v2 ? docs.parseSendRequestV2(tuple) : docs.parseSendRequest(tuple);
+        const v4 = document.schemaId === docs.kinds.sendRequestV4;
+        const v3 = v4 || document.schemaId === docs.kinds.sendRequestV3;
+        const v2 = v3 || document.schemaId === docs.kinds.sendRequestV2; // v3 and v4 are answered with the v2 receipt
+        const request = v4 ? docs.parseSendRequestV4(tuple) : v3 ? docs.parseSendRequestV3(tuple) : v2 ? docs.parseSendRequestV2(tuple) : docs.parseSendRequest(tuple);
         const mouth = mouths.get(request.persona);
         const receipt = mouth ? await mouth.send(request) : { requestId: request.requestId, eventId: null, refusal: "UnknownPersona", newer: [] };
         if (!v2 && receipt.refusal === "NotSent") receipt.refusal = "SendFailed"; // the v1 receipt has no word for it; SendFailed is the safe reading
@@ -1217,6 +1256,29 @@ export const replyLinkFromEnv = env => env.CHAT_PENDING_V4 === "1";
 export const fetchFromEnv = env => env.CHAT_FETCH === "1";
 // The follow flag, the same way. Off, the mouth never emits basis "follow" (Huginn's variant is Basis::FollowUp, wire string "follow", FOLLOW_UP_BASIS f09bc56e).
 export const followFromEnv = env => env.CHAT_FOLLOW === "1";
+
+export function poseClassifierUrlFromEnv(env) {
+  const raw = env.POSE_CLASSIFIER_URL?.trim();
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`POSE_CLASSIFIER_URL is invalid: ${raw}`);
+  }
+  const loopback = /^127\.\d+\.\d+\.\d+$/.test(parsed.hostname) || parsed.hostname === "[::1]" || parsed.hostname === "localhost";
+  if (parsed.protocol !== "http:" || !loopback) {
+    throw new Error(`POSE_CLASSIFIER_URL must be a loopback http:// URL (127.0.0.1, [::1], or localhost): ${raw}`);
+  }
+  return parsed.toString();
+}
+
+export function poseClassifierTimeoutFromEnv(env) {
+  const raw = env.POSE_CLASSIFIER_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_POSE_TIMEOUT_MS;
+  if (!/^-?\d+$/.test(raw)) return DEFAULT_POSE_TIMEOUT_MS;
+  return Math.min(2000, Math.max(50, Number.parseInt(raw, 10)));
+}
 
 function required(env, name) {
   if (!env[name]) throw new Error(`${name} is required`);
@@ -1267,10 +1329,11 @@ export async function main(env = process.env) {
     const gate = createRoomGate(); // one for every Persona: two Minds in one room take turns
     const fetchEnabled = fetchFromEnv(env);
     const replyLink = replyLinkFromEnv(env); // default off: Huginn pins the v3 tuple bytes until it reads v4
+    const classifyPose = createPoseClassifier({ url: poseClassifierUrlFromEnv(env), timeoutMs: poseClassifierTimeoutFromEnv(env), log });
     const mouths = new Map(personas.map(persona => {
       mkdirSync(join(stateRoot, persona), { recursive: true });
       return [persona, createMouth({
-        persona, homeserver, serverName, rooms: roomsByPersona.get(persona), token: tokens.get(persona), gate, replyLink, follow: followFromEnv(env), isServed: async id => { await Promise.all([...mouths.values()].map(m => m.start().catch(() => {}))); return [...mouths.values()].some(m => m.userId === id); }, log: line => log(`${persona}: ${line}`),
+        persona, homeserver, serverName, rooms: roomsByPersona.get(persona), token: tokens.get(persona), gate, replyLink, follow: followFromEnv(env), classifyPose, isServed: async id => { await Promise.all([...mouths.values()].map(m => m.start().catch(() => {}))); return [...mouths.values()].some(m => m.userId === id); }, log: line => log(`${persona}: ${line}`),
         images: imageRoot ? createImageStore({ root: join(imageRoot, persona), log: line => log(`${persona}: ${line}`) }) : null,
         state: cultcacheState({ runtime, path: join(stateRoot, persona, "cursor.cc") }),
         brake: createBrakeReader({ controlPath: join(controlRoot, persona, "control.cc"), readStore: runtime.readSingleFileStore, decode: runtime.msgpack.decode }),

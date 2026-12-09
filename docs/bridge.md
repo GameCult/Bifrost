@@ -292,7 +292,7 @@ The intended shape:
 
 VoidBot still owns room reading, moderation judgment, archive/source retrieval, and Persona cognition. Bifrost owns Discord when Discord is being used as the Labor Platform interface or swarm transport.
 
-### Send requests (`chat_send_request.v1`, `.v2`, `.v3`)
+### Send requests (`chat_send_request.v1`, `.v2`, `.v3`, `.v4`) and open-direct (`chat_open_direct_request.v1`, `.v2`)
 
 A send is one `PUT /rooms/{room}/send/m.room.message/{request_id}`: the request id is the Matrix transaction id, so a repeat under the same id is idempotent at the homeserver (Synapse dedupes a transaction id per access token for at least 30 minutes and returns the original event id).
 
@@ -301,8 +301,13 @@ A send is one `PUT /rooms/{room}/send/m.room.message/{request_id}`: the request 
 | `gamecult.persona.chat_send_request.v1` | `[request_id, persona, room_alias, text]` | `chat_send_receipt.v1` `[request_id, event_id, refusal]` |
 | `gamecult.persona.chat_send_request.v2` | the v1 tuple, then `basis`: nil or `[seen_event_id or nil, since_unix_ms]` | `chat_send_receipt.v2` `[request_id, event_id, refusal, newer]` |
 | `gamecult.persona.chat_send_request.v3` | the v2 tuple, then `resend`: a boolean | `chat_send_receipt.v2`, whose refusal may be `RoomMoved`, `ResendUnknown` or `NotSent` |
+| `gamecult.persona.chat_send_request.v4` | the v3 tuple, then `pose`: nil or a lowercase slug `[a-z][a-z0-9-]{0,31}` | `chat_send_receipt.v2` |
+| `gamecult.persona.chat_open_direct_request.v1` | `[request_id, persona, user_id, text]` | `chat_open_direct_receipt.v1` `[request_id, outcome, room_id, event_id]` |
+| `gamecult.persona.chat_open_direct_request.v2` | the v1 open-direct tuple, then `pose`: nil or a lowercase slug `[a-z][a-z0-9-]{0,31}` | `chat_open_direct_receipt.v1` |
 
-A v2 or v3 send with a `basis` is checked inside the room gate: if messages that move the room are newer than what she saw, the mouth makes no PUT and answers `RoomMoved` with their ids (`newer`, oldest first, at most 50).
+A v2, v3, or v4 send with a `basis` is checked inside the room gate: if messages that move the room are newer than what she saw, the mouth makes no PUT and answers `RoomMoved` with their ids (`newer`, oldest first, at most 50).
+
+**Persona pose (`org.gamecult.pose`) and fail-open loopback classifier.** Every `m.room.message` PUT body emitted by `send` or `openDirect` carries `"org.gamecult.pose"`. When the request provides a valid explicit `pose` slug (`[a-z][a-z0-9-]{0,31}`, including Persona signature poses), that explicit pose is stamped directly and the classifier is never called. When `pose` is omitted or `null`, the mouth classifies the raw `text` (for `openDirect`, before prepending any not-E2EE notice) outside the room gate (`gate.run`) so classifier I/O never holds room ordering, and stamps a pose from the shared vocabulary (`neutral`, `happy`, `amused`, `thinking`, `annoyed`, `surprised`). When `POSE_CLASSIFIER_URL` is configured, it must be a loopback `http://` URL (`127.0.0.1`, `[::1]`, or `localhost`; non-loopback URLs fail startup loudly); the mouth `POST`s `{ "text": ... }` with a bounded timeout (`POSE_CLASSIFIER_TIMEOUT_MS`, integer clamped `50..2000`, default `250`). Unknown or non-shared labels returned by the classifier (including signature poses) and any classifier error, timeout, non-200 status, or malformed JSON fail open to `"neutral"` and log once without failing the send. `tools/persona-pose-classifier.py` runs the loopback `ThreadingHTTPServer` (`POSE_CLASSIFIER_LISTEN` default `127.0.0.1:17885`, `POSE_MODEL_DIR` default `/opt/gamecult/pose-classifier/model`) over `roberta-base-go_emotions-onnx-int8`, applying sigmoid + max aggregation and a neutral dominance gate (`POSE_MIN_CONFIDENCE=0.35`, `POSE_NEUTRAL_DOMINANCE=0.70`, `POSE_NEUTRAL_OVERRIDE_FLOOR=0.50`).
 
 **`NotSent` and `SendFailed`** (v2 receipt) say whether a PUT was attempted. `NotSent`: the mouth attempted no PUT and posted nothing, because something failed before it (the room join or start, the room-head read for the basis check); the request id is not remembered, so the caller sends the line again as a first send (`resend` false). A resend of that id is answered `ResendUnknown`, which is why it must not be sent as a resend. `SendFailed`: a PUT was attempted and its outcome is unknown (a timeout, a 5xx, a dropped connection); the id is remembered, and the caller may repeat it with `resend` true. A resend that itself fails before its PUT is `SendFailed`, not `NotSent`, because the try it repeats may have posted. A v1 caller has no word for `NotSent` and is answered `SendFailed`.
 

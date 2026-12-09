@@ -230,7 +230,7 @@ test("send_uses_request_id_txn: the PUT carries txnId = request_id and a repeat 
     assert.equal(puts.length, 2);
     for (const put of puts) {
       assert.equal(put.path, "/_matrix/client/v3/rooms/!swarm:gamecult.test/send/m.room.message/req 7f");
-      assert.deepEqual(put.body, { msgtype: "m.text", body: "hello world" });
+      assert.deepEqual(put.body, { msgtype: "m.text", body: "hello world", "org.gamecult.pose": "neutral" });
     }
     assert.notEqual((await mouth.send({ ...request, requestId: "req-8" })).eventId, one.eventId, "a different request is a different txn");
   } finally { await hs.close(); }

@@ -441,8 +441,12 @@ test("the RUDP endpoint answers a v1 send with the three-field receipt and a v2 
     document = await reply(3);
     assert.equal(document.schemaId, docs.kinds.sendReceiptV2, "a v3 send is answered with the v2 receipt");
     assert.equal(seen.at(-1).resend, true, "the flag reaches the mouth");
-    put(docs.kinds.sendRequestV2, "v2-ghost", docs.sendRequestV2Tuple({ requestId: "v2-ghost", persona: "ghost", roomAlias: "#swarm:gamecult.org", text: "x" }));
+    put(docs.kinds.sendRequestV4, "v4", docs.sendRequestV4Tuple({ requestId: "v4", persona: "eureka", roomAlias: "#swarm:gamecult.org", text: "posed", basis: { seenEventId: "$s", sinceUnixMs: 5 }, resend: false, pose: "hood-smug" }));
     document = await reply(4);
+    assert.equal(document.schemaId, docs.kinds.sendReceiptV2, "a v4 send is answered with the v2 receipt");
+    assert.equal(seen.at(-1).pose, "hood-smug", "the pose reaches the mouth");
+    put(docs.kinds.sendRequestV2, "v2-ghost", docs.sendRequestV2Tuple({ requestId: "v2-ghost", persona: "ghost", roomAlias: "#swarm:gamecult.org", text: "x" }));
+    document = await reply(5);
     assert.deepEqual(docs.parseSendReceiptV2(msgpack.decode(document.payload)), { requestId: "v2-ghost", eventId: null, refusal: "UnknownPersona", newer: [] });
   } finally {
     server.close();
@@ -572,10 +576,17 @@ test("the RUDP endpoint answers an open-direct request with a receipt for its Pe
     assert.deepEqual(opened, [{ requestId: "req-1", persona: "eureka", userId: "@meta:gamecult.org", text: "hello" }]);
 
     reply = nextReply();
+    put(docs.kinds.openDirectRequestV2, "req-1b", docs.openDirectRequestV2Tuple({ requestId: "req-1b", persona: "eureka", userId: "@meta:gamecult.org", text: "hello posed", pose: "glitch" }));
+    document = await reply;
+    assert.equal(document.schemaId, docs.kinds.openDirectReceipt);
+    assert.deepEqual(docs.parseOpenDirectReceipt(msgpack.decode(document.payload)), { requestId: "req-1b", outcome: "Opened", roomId: "!dm1:gamecult.org", eventId: "$line1" });
+    assert.deepEqual(opened.at(-1), { requestId: "req-1b", persona: "eureka", userId: "@meta:gamecult.org", text: "hello posed", pose: "glitch" });
+
+    reply = nextReply();
     put(docs.kinds.openDirectRequest, "req-2", docs.openDirectRequestTuple({ requestId: "req-2", persona: "other", userId: "@meta:gamecult.org", text: "hello" }), "other");
     document = await reply;
     assert.deepEqual(docs.parseOpenDirectReceipt(msgpack.decode(document.payload)), { requestId: "req-2", outcome: "UnknownPersona", roomId: null, eventId: null });
-    assert.equal(opened.length, 1, "nothing reached a mouth for the unlisted Persona");
+    assert.equal(opened.length, 2, "nothing reached a mouth for the unlisted Persona");
 
     reply = nextReply();
     put("gamecult.persona.chat_invented_request.v9", "req-3", ["x"]);

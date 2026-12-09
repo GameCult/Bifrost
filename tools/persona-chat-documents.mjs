@@ -19,9 +19,11 @@ export const kinds = Object.freeze({
   sendReceipt: "gamecult.persona.chat_send_receipt.v1",
   sendRequestV2: "gamecult.persona.chat_send_request.v2",
   sendRequestV3: "gamecult.persona.chat_send_request.v3", // the v2 tuple plus resend; answered with the v2 receipt
+  sendRequestV4: "gamecult.persona.chat_send_request.v4", // the v3 tuple plus pose; answered with the v2 receipt
   sendReceiptV2: "gamecult.persona.chat_send_receipt.v2",
   refusal: "gamecult.persona.chat_refusal.v1",
   openDirectRequest: "gamecult.persona.chat_open_direct_request.v1",
+  openDirectRequestV2: "gamecult.persona.chat_open_direct_request.v2", // the v1 tuple plus pose; answered with the v1 receipt
   openDirectReceipt: "gamecult.persona.chat_open_direct_receipt.v1",
   fetchRequest: "gamecult.persona.chat_fetch_request.v1", // served only when the mouth's CHAT_FETCH flag is on, else an unknown kind
   fetchReceipt: "gamecult.persona.chat_fetch_receipt.v1",
@@ -145,6 +147,24 @@ export function parseSendRequestV3(t) {
   return { ...parseSendRequestV2(fields.slice(0, 5)), resend: fields[5] };
 }
 
+export const SHARED_POSES = Object.freeze(["neutral", "happy", "amused", "thinking", "annoyed", "surprised"]);
+export const POSE_LABEL = /^[a-z][a-z0-9-]{0,31}$/;
+
+export function poseField(v) {
+  if (v === null) return null;
+  if (typeof v !== "string" || !POSE_LABEL.test(v)) throw new Error("pose must be null or a lowercase slug [a-z][a-z0-9-]{0,31}");
+  return v;
+}
+
+// v4: the v3 send plus `pose` (null or a lowercase slug matching POSE_LABEL); answered with the v2 receipt.
+export function sendRequestV4Tuple({ pose = null, ...request }) {
+  return [...sendRequestV3Tuple(request), poseField(pose)];
+}
+export function parseSendRequestV4(t) {
+  const fields = tuple(t, 7, "chat_send_request_v4");
+  return { ...parseSendRequestV3(fields.slice(0, 6)), pose: poseField(fields[6]) };
+}
+
 // `newer` is the ids of the messages that moved the room, oldest first: non-empty exactly when the refusal is RoomMoved.
 function checkReceiptV2(eventId, refusal, newer) {
   if ((eventId === null) === (refusal === null)) throw new Error("a send receipt carries exactly one of event_id and refusal");
@@ -180,6 +200,15 @@ export function parseOpenDirectRequest(t) {
   if (typeof body !== "string") throw new Error("chat_open_direct_request text must be a string");
   if (Buffer.byteLength(body, "utf8") > maxTextBytes) throw new Error("chat_open_direct_request text is over the byte bound");
   return { requestId: text(requestId, "request_id"), persona: text(persona, "persona"), userId: text(userId, "user_id"), text: body };
+}
+
+// v2: the open-direct request plus `pose` (null or a lowercase slug matching POSE_LABEL); answered with the v1 receipt.
+export function openDirectRequestV2Tuple({ pose = null, ...request }) {
+  return [...openDirectRequestTuple(request), poseField(pose)];
+}
+export function parseOpenDirectRequestV2(t) {
+  const fields = tuple(t, 5, "chat_open_direct_request_v2");
+  return { ...parseOpenDirectRequest(fields.slice(0, 4)), pose: poseField(fields[4]) };
 }
 
 function checkDirectReceipt(outcome, roomId, eventId) {
