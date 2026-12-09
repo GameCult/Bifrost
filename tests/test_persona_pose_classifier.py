@@ -216,6 +216,31 @@ class TestPoseHttpServer(unittest.TestCase):
             status, _ = self._request("POST", "/classify", bad, {"Content-Type": "application/json"})
             self.assertEqual(status, 400)
 
+    def test_classify_exception_returns_500_json_and_handler_sets_timeout(self):
+        self.assertEqual(clf.make_handler(lambda _: None).timeout, 5)
+
+        def exploding_classify(_text):
+            raise RuntimeError("ort exploded with secret path /opt/internal")
+
+        srv = clf.create_server("127.0.0.1", 0, exploding_classify)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_address[1]}/classify",
+                data=json.dumps({"text": "boom"}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ctx.exception.code, 500)
+            body = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertEqual(body, {"error": "classification failed"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

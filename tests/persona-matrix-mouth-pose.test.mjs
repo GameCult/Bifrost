@@ -345,12 +345,92 @@ test("poseClassifierUrlFromEnv and poseClassifierTimeoutFromEnv validate loopbac
   for (const bad of ["http://10.0.0.2:17885/classify", "http://example.com/classify", "https://127.0.0.1:17885/classify", "not-a-url"]) {
     assert.throws(() => poseClassifierUrlFromEnv({ POSE_CLASSIFIER_URL: bad }), /loopback|invalid/);
   }
+  for (const cred of ["http://user:s3cret@127.0.0.1:17885/classify", "http://alice@localhost:17885/classify"]) {
+    assert.throws(
+      () => poseClassifierUrlFromEnv({ POSE_CLASSIFIER_URL: cred }),
+      err => /must not contain credentials/.test(err.message) && !err.message.includes("s3cret") && !err.message.includes("alice"),
+    );
+  }
 
-  assert.equal(poseClassifierTimeoutFromEnv({}), 250);
+  assert.equal(poseClassifierTimeoutFromEnv({}), 1000);
   assert.equal(poseClassifierTimeoutFromEnv({ POSE_CLASSIFIER_TIMEOUT_MS: "10" }), 50);
-  assert.equal(poseClassifierTimeoutFromEnv({ POSE_CLASSIFIER_TIMEOUT_MS: "9999" }), 2000);
+  assert.equal(poseClassifierTimeoutFromEnv({ POSE_CLASSIFIER_TIMEOUT_MS: "9999" }), 5000);
+  assert.equal(poseClassifierTimeoutFromEnv({ POSE_CLASSIFIER_TIMEOUT_MS: "2500" }), 2500);
   assert.equal(poseClassifierTimeoutFromEnv({ POSE_CLASSIFIER_TIMEOUT_MS: "400" }), 400);
-  assert.equal(poseClassifierTimeoutFromEnv({ POSE_CLASSIFIER_TIMEOUT_MS: "abc" }), 250);
+  assert.equal(poseClassifierTimeoutFromEnv({ POSE_CLASSIFIER_TIMEOUT_MS: "abc" }), 1000);
+});
+
+test("createPoseClassifier blocks redirects, cancels non-200 bodies, logs outage once until recovery, and logs unexpected labels once", async () => {
+  // 1. Outage transition logs once, resets on HTTP 200 recovery, then logs once on next outage
+  let mode = "down";
+  const logs = [];
+  let cancelled = 0;
+  const fetchStub = async (url, init) => {
+    assert.equal(init.redirect, "error");
+    if (mode === "down") throw new Error("connect ECONNREFUSED");
+    if (mode === "http500") return { ok: false, status: 500, body: { cancel: async () => { cancelled++; } } };
+    if (mode === "glitch") return new Response(JSON.stringify({ pose: "glitch" }), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify({ pose: "happy" }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const classify = createPoseClassifier({ url: "http://127.0.0.1:17885/classify", fetch: fetchStub, log: msg => logs.push(msg) });
+
+  assert.equal(await classify("a"), "neutral");
+  assert.equal(await classify("b"), "neutral");
+  assert.equal(logs.length, 1, "consecutive failures log only once");
+
+  mode = "ok";
+  assert.equal(await classify("c"), "happy");
+
+  mode = "http500";
+  assert.equal(await classify("d"), "neutral");
+  assert.equal(await classify("e"), "neutral");
+  assert.equal(cancelled, 2, "unread !response.ok body must be cancelled");
+  assert.equal(logs.length, 2, "outage state resets after a successful response");
+
+  mode = "glitch";
+  assert.equal(await classify("f"), "neutral");
+  assert.equal(await classify("g"), "neutral");
+  assert.equal(logs.length, 3, "unexpected non-shared label logs once per label");
+  assert.match(logs[2], /unexpected pose "glitch"/);
+
+  // 2. Real HTTP 302 redirect is refused by redirect: "error" and fails open
+  const redirectSrv = createServer((req, res) => {
+    res.writeHead(302, { location: "http://example.com/classify" });
+    res.end();
+  });
+  await new Promise(ok => redirectSrv.listen(0, "127.0.0.1", ok));
+  try {
+    const rLogs = [];
+    const rClassify = createPoseClassifier({ url: `http://127.0.0.1:${redirectSrv.address().port}/classify`, log: m => rLogs.push(m) });
+    assert.equal(await rClassify("hi"), "neutral");
+    assert.equal(rLogs.length, 1);
+  } finally {
+    redirectSrv.closeAllConnections();
+    await new Promise(ok => redirectSrv.close(ok));
+  }
+});
+
+test("held brake, UnknownRoom, PersonaMismatch, and EmptyText never call classifyPose", async () => {
+  const hs = await startFakeHomeserver();
+  try {
+    let calls = 0;
+    const classifyPose = async () => { calls++; return "happy"; };
+
+    const brakedMouth = makeMouth(hs, { brake: async () => false, classifyPose });
+    assert.equal((await brakedMouth.send({ requestId: "b1", persona: "eureka", roomAlias: ROOM_ALIAS, text: "hi" })).refusal, "Brake");
+    assert.equal((await brakedMouth.openDirect({ requestId: "b2", persona: "eureka", userId: META, text: "hi" })).outcome, "Brake");
+
+    const mouth = makeMouth(hs, { classifyPose });
+    assert.equal((await mouth.send({ requestId: "u1", persona: "eureka", roomAlias: `#unknown:${HS}`, text: "hi" })).refusal, "UnknownRoom");
+    assert.equal((await mouth.send({ requestId: "m1", persona: "other", roomAlias: ROOM_ALIAS, text: "hi" })).refusal, "PersonaMismatch");
+    assert.equal((await mouth.send({ requestId: "e1", persona: "eureka", roomAlias: ROOM_ALIAS, text: "   " })).refusal, "EmptyText");
+    assert.equal((await mouth.openDirect({ requestId: "dm-m", persona: "other", userId: META, text: "hi" })).outcome, "PersonaMismatch");
+    assert.equal((await mouth.openDirect({ requestId: "dm-e", persona: "eureka", userId: META, text: "   " })).outcome, "EmptyText");
+
+    assert.equal(calls, 0, "refused requests must not invoke classifyPose");
+  } finally {
+    await hs.close();
+  }
 });
 
 test("end-to-end RUDP startChatEndpoint handles sendRequestV4 and openDirectRequestV2", async () => {

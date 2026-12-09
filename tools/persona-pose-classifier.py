@@ -8,6 +8,7 @@ import math
 import os
 import socket
 import sys
+import threading
 
 SHARED_POSES = ("neutral", "happy", "amused", "thinking", "annoyed", "surprised")
 POSE_EMOTIONS = {
@@ -128,6 +129,7 @@ def load_classifier(
         providers=["CPUExecutionProvider"],
     )
     input_names = {inp.name for inp in session.get_inputs()}
+    infer_sem = threading.Semaphore(2)
 
     def classify(text: str):
         if not text.strip():
@@ -139,7 +141,8 @@ def load_classifier(
         }
         if "token_type_ids" in input_names:
             feed["token_type_ids"] = np.zeros_like(feed["input_ids"])
-        logits = session.run(None, feed)[0][0]
+        with infer_sem:
+            logits = session.run(None, feed)[0][0]
         return select_pose(logits, id2label, min_confidence, neutral_dominance, neutral_override_floor)
 
     return classify
@@ -147,16 +150,21 @@ def load_classifier(
 
 def make_handler(classify_fn):
     class PoseHandler(BaseHTTPRequestHandler):
+        timeout = 5
+
         def log_message(self, format, *args):  # noqa: A002
             pass
 
         def _send_json(self, status: int, payload: dict):
             data = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
         def do_GET(self):  # noqa: N802
             if self.path == "/health":
@@ -189,7 +197,10 @@ def make_handler(classify_fn):
             if not text.strip():
                 pose, emotion, score = ("neutral", "neutral", 1.0)
             else:
-                pose, emotion, score = classify_fn(text)
+                try:
+                    pose, emotion, score = classify_fn(text)
+                except Exception:
+                    return self._send_json(500, {"error": "classification failed"})
             return self._send_json(200, {"pose": pose, "emotion": emotion, "score": round(float(score), 6)})
 
     return PoseHandler

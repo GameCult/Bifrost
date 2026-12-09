@@ -92,24 +92,40 @@ const MAX_ATTEMPTS = 500; // request ids remembered per mouth; the oldest are fo
 const HEAD_PAGE = 50; // the room head a gated send reads; also the most ids a RoomMoved receipt names
 export const POSE_KEY = "org.gamecult.pose";
 export const SHARED_POSE_SET = new Set(docs.SHARED_POSES);
-export const DEFAULT_POSE_TIMEOUT_MS = 250;
+export const DEFAULT_POSE_TIMEOUT_MS = 1000;
 
 export function createPoseClassifier({ url, fetch: httpFetch = globalThis.fetch, timeoutMs = DEFAULT_POSE_TIMEOUT_MS, log = () => {} } = {}) {
   if (!url) return async () => "neutral";
+  let unavailable = false;
+  const unexpectedLogged = new Set();
   return async text => {
     try {
       const response = await httpFetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ text }),
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) {
+        response.body?.cancel?.().catch(() => {});
+        throw new Error(`HTTP ${response.status}`);
+      }
       const data = await response.json();
+      unavailable = false;
       const pose = data?.pose;
-      return SHARED_POSE_SET.has(pose) ? pose : "neutral";
+      if (SHARED_POSE_SET.has(pose)) return pose;
+      const label = typeof pose === "string" ? pose.slice(0, 64) : String(pose);
+      if (!unexpectedLogged.has(label)) {
+        if (unexpectedLogged.size < 64) unexpectedLogged.add(label);
+        log(`pose classifier returned unexpected pose ${JSON.stringify(label)}; using neutral`);
+      }
+      return "neutral";
     } catch (error) {
-      log(`pose classifier unavailable: ${error?.message ?? String(error)}; using neutral`);
+      if (!unavailable) {
+        unavailable = true;
+        log(`pose classifier unavailable: ${error?.message ?? String(error)}; using neutral`);
+      }
       return "neutral";
     }
   };
@@ -1264,11 +1280,14 @@ export function poseClassifierUrlFromEnv(env) {
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`POSE_CLASSIFIER_URL is invalid: ${raw}`);
+    throw new Error("POSE_CLASSIFIER_URL is invalid");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("POSE_CLASSIFIER_URL must not contain credentials");
   }
   const loopback = /^127\.\d+\.\d+\.\d+$/.test(parsed.hostname) || parsed.hostname === "[::1]" || parsed.hostname === "localhost";
   if (parsed.protocol !== "http:" || !loopback) {
-    throw new Error(`POSE_CLASSIFIER_URL must be a loopback http:// URL (127.0.0.1, [::1], or localhost): ${raw}`);
+    throw new Error(`POSE_CLASSIFIER_URL must be a loopback http:// URL (127.0.0.1, [::1], or localhost): ${parsed.origin}`);
   }
   return parsed.toString();
 }
@@ -1277,7 +1296,7 @@ export function poseClassifierTimeoutFromEnv(env) {
   const raw = env.POSE_CLASSIFIER_TIMEOUT_MS?.trim();
   if (!raw) return DEFAULT_POSE_TIMEOUT_MS;
   if (!/^-?\d+$/.test(raw)) return DEFAULT_POSE_TIMEOUT_MS;
-  return Math.min(2000, Math.max(50, Number.parseInt(raw, 10)));
+  return Math.min(5000, Math.max(50, Number.parseInt(raw, 10)));
 }
 
 function required(env, name) {
