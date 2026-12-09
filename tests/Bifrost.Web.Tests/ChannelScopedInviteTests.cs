@@ -232,7 +232,7 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
         var token = Link.Match(mintedHtml).Groups[1].Value;
         Assert.True(token.Length > 0);
 
-        var listing = await (await admin.GetAsync("/App/Members")).Content.ReadAsStringAsync();
+        var listing = WebUtility.HtmlDecode(await (await admin.GetAsync("/App/Members")).Content.ReadAsStringAsync());
         Assert.Contains("#rtd", listing);
         Assert.Contains("0 / ∞", listing);
         Assert.Contains("Never", listing);

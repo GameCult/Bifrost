@@ -134,7 +134,7 @@ public sealed class InternalChatEntitlementTests : IDisposable
         Assert.Equal("active", before.GetProperty("status").GetString());
         Assert.Empty(before.GetProperty("estates").EnumerateArray().ToArray());
         Assert.False(before.GetProperty("unscopedChatInvite").GetBoolean());
-        Assert.Equal(["rtd"], before.GetProperty("rooms").EnumerateArray().Select(x => x.GetString()).ToArray());
+        Assert.Equal(["rtd"], before.GetProperty("rooms").EnumerateArray().Select(x => x.GetString()!).ToArray());
         Assert.True(before.GetProperty("canChat").GetBoolean());
         Assert.True(before.GetProperty("scopedOnly").GetBoolean());
 
@@ -163,9 +163,9 @@ public sealed class InternalChatEntitlementTests : IDisposable
         Assert.Equal(accountId.ToString("D"), after.GetProperty("accountId").GetString());
         Assert.Equal(localpart, after.GetProperty("localpart").GetString());
         Assert.Equal("active", after.GetProperty("status").GetString());
-        Assert.Equal(["patron"], after.GetProperty("estates").EnumerateArray().Select(x => x.GetString()).ToArray());
+        Assert.Equal(["patron"], after.GetProperty("estates").EnumerateArray().Select(x => x.GetString()!).ToArray());
         Assert.False(after.GetProperty("unscopedChatInvite").GetBoolean());
-        Assert.Equal(["rtd"], after.GetProperty("rooms").EnumerateArray().Select(x => x.GetString()).ToArray());
+        Assert.Equal(["rtd"], after.GetProperty("rooms").EnumerateArray().Select(x => x.GetString()!).ToArray());
         Assert.True(after.GetProperty("canChat").GetBoolean());
         Assert.False(after.GetProperty("scopedOnly").GetBoolean());
     }
