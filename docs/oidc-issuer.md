@@ -103,23 +103,20 @@ The authorize endpoint reads the cookie session and the same actor facts the `/A
 
 ## Chat invites
 
-Who may chat is decided here, by the issuer, and nowhere else: an account holding `UserAccount.ChatInvitedAtUtc` or an `Active`
-membership. "Invited" is derived at token time (authorize, token, userinfo, the logout reconciler: `ChatRefusalAsync`) and is never
-copied to MAS or Synapse. Native registration and Heimdall sign-in create accounts that can use the Mill and the member pages; they do not
-reach chat on their own.
+Who may chat is decided here, by `ChatEntitlements`, and nowhere else: an account holding an Estate (`Active` membership or a current `Patron` tier snapshot), `UserAccount.ChatInvitedAtUtc` (unscoped invite), or an active `ChatRoomGrant` (`RevokedAtUtc IS NULL`). Standing is derived at read time (authorize, token, userinfo, the logout reconciler, and the internal entitlement endpoint) and is never copied into OIDC claims. Native registration and Heimdall sign-in create accounts that can use the Mill and the member pages; they do not reach chat on their own.
 
-- A member with `CanManageMembership` mints an invite on the Members page with a note. The link `https://<host>/invite#<token>` is shown
-  once, on the response to the mint. The token is 32 random bytes; only its SHA-256 (`ChatInvite.TokenHash`) is stored. An invite is valid
-  for 14 days, single use, and can be revoked until redeemed. The audit trail records `chat.invite.minted`, `chat.invite.redeemed` and
-  `chat.invite.revoked`. The payment ledger will later mint the same record through `ChatInviteService.MintAsync`.
-- `GET /invite` serves a page that reads the token from the URL fragment (never sent to a server, so in no request line, access log, error log or Referer) and posts it to `POST /invite`. A live invite sets a one-hour `HttpOnly`, `Secure`, `SameSite=Lax` cookie (`__Host-bifrost_chat_invite`) holding
-  the token and redirects to the sign-in chooser. Anything else (unknown, expired, revoked, redeemed) gets one page, `This link is not valid`,
-  with status 404 and no cookie.
-- Redemption has one owner, `ChatInviteService.RedeemCarriedAsync`, called after the Heimdall completion signs in and after native
-  registration signs in. A request carrying the cookie spends the invite onto the signed-in account (`ChatInvitedAtUtc`, `RedeemedByUserAccountId`)
-  in one save conditioned on the invite still being unredeemed and unrevoked, so of two accounts racing for one link one loses. The cookie
-  is cleared either way. An account that is already invited, or `Active`, keeps the invite unspent. GitHub OAuth sign-in redeems nothing, so `/auth/sign-in?provider=github` answers 409 with the sign-ins that do while the cookie is carried.
-- Sessions that were open for an uninvited, non-`Active` account end at the logout reconciler's next pass, as for any refusal read by `ChatRefusalAsync`.
+- A member with `CanManageMembership` mints an invite on `/App/Members` with a note, optional channel alias (`RoomAlias`, e.g. `rtd`), optional `MaxUses` (blank = single-use for full chat, or unlimited for a channel-scoped invite), and expiry (`14d`, `30d`, or `never`). The link `https://<host>/invite#<token>` is shown once, on the response to the mint. The token is 32 random bytes; only its SHA-256 (`ChatInvite.TokenHash`) is stored. Multi-use invites may be revoked at any time until exhausted, even after partial redemptions. The audit trail records `chat.invite.minted`, `chat.invite.redeemed`, `chat.room_grant.granted`, and `chat.invite.revoked`.
+- `GET /invite` serves a page that reads the token from the URL fragment (never sent to a server, so in no request line, access log, error log or Referer) and posts it to `POST /invite`. A live invite sets a one-hour `HttpOnly`, `Secure`, `SameSite=Lax` cookie (`__Host-bifrost_chat_invite`) holding the token and redirects to `/auth/sign-in` (sending channel-scoped invites to `/invite/accepted?room=<alias>` after sign-in, which renders the GameCult Chat CTA). Anything else (unknown, expired, revoked, exhausted) gets `This link is not valid` with status 404 and no cookie.
+- Redemption has one owner, `ChatInviteService.RedeemCarriedAsync`, called after Heimdall completion signs in and after native registration signs in. Unscoped invites set `ChatInvitedAtUtc`; channel-scoped invites insert a `ChatRoomGrant` row for `(UserAccountId, RoomAlias)`. An account that already holds any Estate or already holds that invite's standing keeps the invite unspent. Multi-use redemptions use optimistic concurrency (`ChatInvite.UseCount`) with retry; single-use races have one winner. GitHub OAuth sign-in redeems nothing, so `/auth/sign-in?provider=github` answers 409 while the cookie is carried.
+- Sessions that were open for an account whose standing is revoked (`ChatRoomGrant.RevokedAtUtc` set, or suspended) end at the logout reconciler's next pass, as for any refusal read by `ChatRefusalAsync`.
+
+### Channel-scoped invites, Estate upgrades, and internal entitlements
+
+- **Channel-scoped standing (`ChatRoomGrant`)**: an account with only active `ChatRoomGrant` rows (`scopedOnly: true`, `estates: []`, `rooms: ["rtd"]`) passes OIDC chat authorization (`canChat: true`) so MAS can issue a Matrix session for the same `UserAccount.Id` and `NormalizedBifrostIdentity`. Room-level enforcement in Matrix reads the internal entitlement snapshot below.
+- **In-place Estate upgrade**: if that same account later becomes a `Patron` (via `PatronageService.RecordSupportEventAsync` adding a current `Patron` `TierSnapshot`) or an `Active` member, `ChatEntitlements` immediately reflects `estates: ["patron"]` / `["member"]` and `scopedOnly: false` on the same `accountId` and `localpart` with no account migration.
+- **Internal loopback endpoint (`GET /internal/chat/entitlements/{localpart}`)**: mapped only when `Bifrost:InternalChat:TokenPath` is configured (absent -> 404). Requires `Authorization: Bearer <token>` matching the configured file via constant-time comparison (else `401` with `WWW-Authenticate: Bearer`) and always sets `Cache-Control: no-store`. Returns `404` for unknown localparts or `200` JSON:
+  `{ accountId, localpart, status, estates, unscopedChatInvite, rooms, canChat, scopedOnly }`.
+  Suspended accounts return `status: "suspended"`, `estates: []`, `unscopedChatInvite: false`, `rooms: []`, `canChat: false`, `scopedOnly: false`.
 
 ## Chat needs a receipt
 

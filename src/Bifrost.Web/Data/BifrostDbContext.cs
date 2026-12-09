@@ -21,6 +21,8 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
 
     public DbSet<ChatInvite> ChatInvites => Set<ChatInvite>();
 
+    public DbSet<ChatRoomGrant> ChatRoomGrants => Set<ChatRoomGrant>();
+
     public DbSet<Project> Projects => Set<Project>();
 
     public DbSet<WorkItem> WorkItems => Set<WorkItem>();
@@ -151,7 +153,9 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
             entity.HasIndex(x => x.TokenHash).IsUnique();
             entity.Property(x => x.TokenHash).HasMaxLength(64);
             entity.Property(x => x.Note).HasMaxLength(500);
-            // The single-use fact: a redemption saves `WHERE RedeemedAtUtc IS NULL`, so of two racing accounts one save loses.
+            entity.Property(x => x.RoomAlias).HasMaxLength(64);
+            // Concurrency tokens guard single-use and multi-use redemptions as well as revocation races.
+            entity.Property(x => x.UseCount).IsConcurrencyToken();
             entity.Property(x => x.RedeemedAtUtc).IsConcurrencyToken();
             entity.Property(x => x.RevokedAtUtc).IsConcurrencyToken();
             entity.HasOne<UserAccount>()
@@ -161,6 +165,24 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
             entity.HasOne<UserAccount>()
                 .WithMany()
                 .HasForeignKey(x => x.RedeemedByUserAccountId)
+                .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        modelBuilder.Entity<ChatRoomGrant>(entity =>
+        {
+            entity.Property(x => x.RoomAlias).HasMaxLength(64);
+            entity.HasIndex(x => new { x.UserAccountId, x.RoomAlias })
+                .IsUnique()
+                .HasDatabaseName("UX_ChatRoomGrants_UserAccountId_RoomAlias_Live")
+                .HasFilter("\"RevokedAtUtc\" IS NULL");
+            entity.HasIndex(x => x.RoomAlias);
+            entity.HasOne<UserAccount>()
+                .WithMany()
+                .HasForeignKey(x => x.UserAccountId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne<ChatInvite>()
+                .WithMany()
+                .HasForeignKey(x => x.SourceInviteId)
                 .OnDelete(DeleteBehavior.SetNull);
         });
 

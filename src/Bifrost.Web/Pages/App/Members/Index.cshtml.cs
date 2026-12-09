@@ -53,6 +53,9 @@ public sealed class IndexModel(
     /// <summary>The link just minted, present only on the response to the mint.</summary>
     public string? MintedLink { get; private set; }
 
+    /// <summary>Metadata of the invite just minted, present only on the response to the mint.</summary>
+    public ChatInvite? MintedInvite { get; private set; }
+
     public async Task OnGetAsync(CancellationToken cancellationToken)
     {
         await LoadAsync(cancellationToken);
@@ -66,17 +69,61 @@ public sealed class IndexModel(
             return Forbid();
         }
 
-        // The mint form carries only the note, so only the note is checked: ModelState also holds the profile form's required fields, which this post never sends.
+        // The mint form carries only Input.* fields, so only those are checked: ModelState also holds the profile form's required fields, which this post never sends.
         if (string.IsNullOrWhiteSpace(Input.Note) || Input.Note.Length > 500)
         {
             ModelState.AddModelError($"{nameof(Input)}.{nameof(Input.Note)}", "Say who this invite is for, in at most 500 characters.");
+        }
+
+        string? roomAlias = null;
+        if (!string.IsNullOrWhiteSpace(Input.RoomAlias))
+        {
+            try
+            {
+                roomAlias = ChatInviteService.NormalizeRoomAlias(Input.RoomAlias);
+            }
+            catch (ArgumentException)
+            {
+                ModelState.AddModelError($"{nameof(Input)}.{nameof(Input.RoomAlias)}", "Channel alias must be 1-64 characters of lowercase letters, digits, '.', '_' or '-'.");
+            }
+        }
+
+        if (Input.MaxUses is <= 0)
+        {
+            ModelState.AddModelError($"{nameof(Input)}.{nameof(Input.MaxUses)}", "Max uses must be greater than zero.");
+        }
+
+        var expiryKey = string.IsNullOrWhiteSpace(Input.Expiry) ? "14d" : Input.Expiry.Trim();
+        TimeSpan? lifetime = null;
+        var validExpiry = true;
+        switch (expiryKey)
+        {
+            case "14d":
+                lifetime = ChatInviteService.Lifetime;
+                break;
+            case "30d":
+                lifetime = TimeSpan.FromDays(30);
+                break;
+            case "never":
+                lifetime = null;
+                break;
+            default:
+                validExpiry = false;
+                ModelState.AddModelError($"{nameof(Input)}.{nameof(Input.Expiry)}", "Expiry must be 14d, 30d, or never.");
+                break;
+        }
+
+        if (!validExpiry || ModelState.Any(x => x.Key.StartsWith($"{nameof(Input)}.", StringComparison.Ordinal) && x.Value?.Errors.Count > 0))
+        {
             await LoadAsync(cancellationToken);
             return Page();
         }
 
-        var (_, token) = await chatInvites.MintAsync(Actor.UserAccount.Id, Input.Note, cancellationToken);
+        int? effectiveMaxUses = Input.MaxUses ?? (roomAlias is null ? 1 : null);
+        var (mintedInvite, token) = await chatInvites.MintAsync(Actor.UserAccount.Id, Input.Note, roomAlias, effectiveMaxUses, lifetime, cancellationToken);
         // The link is shown once, on this response: no redirect, no TempData, nothing stored that could show it again.
         MintedLink = chatInvites.LinkFor(token);
+        MintedInvite = mintedInvite;
         await LoadAsync(cancellationToken);
         return Page();
     }
@@ -425,6 +472,16 @@ public sealed class IndexModel(
         [StringLength(500)]
         [Display(Name = "Who is this for")]
         public string Note { get; set; } = string.Empty;
+
+        [StringLength(64)]
+        [Display(Name = "Channel (optional)")]
+        public string? RoomAlias { get; set; }
+
+        [Display(Name = "Max uses (optional)")]
+        public int? MaxUses { get; set; }
+
+        [Display(Name = "Expires in")]
+        public string Expiry { get; set; } = "14d";
     }
 
     public sealed class UpdateProfileInput

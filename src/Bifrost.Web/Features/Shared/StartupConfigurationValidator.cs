@@ -16,7 +16,8 @@ public sealed class StartupConfigurationValidator(
     IOptions<ConceptVoteOptions> conceptVoteOptions,
     IOptions<DeskOptions> deskOptions,
     IOptions<RegistrationOptions> registrationOptions,
-    OidcIssuerOptions? oidcOptions = null)
+    OidcIssuerOptions? oidcOptions = null,
+    IOptions<InternalChatOptions>? internalChatOptions = null)
 {
     public void Validate()
     {
@@ -24,6 +25,9 @@ public sealed class StartupConfigurationValidator(
 
         // Building the options resolves Heimdall:AppSecretFile, and a bad file stops startup in every environment.
         _ = heimdallOptions.Value;
+
+        // Building InternalChatOptions resolves Bifrost:InternalChat:TokenPath when set, and a bad file stops startup in every environment.
+        _ = internalChatOptions?.Value;
 
         // Checked in every environment: a bad value here would otherwise pass startup and throw on every cast.
         var conceptVotes = conceptVoteOptions.Value;

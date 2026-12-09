@@ -411,8 +411,9 @@ public sealed class TierSnapshot
 }
 
 /// <summary>
-/// An operator-minted, single-use invitation to chat. The link carries a 32-byte random token; only its SHA-256 is stored.
-/// Redeemed onto the account that signs in carrying it (UserAccount.ChatInvitedAtUtc); Bifrost's OIDC issuer reads that fact.
+/// An operator-minted invitation to chat (either unscoped full chat or scoped to a single channel alias, single-use or multi-use).
+/// The link carries a 32-byte random token; only its SHA-256 is stored.
+/// Redeemed onto the account that signs in carrying it (UserAccount.ChatInvitedAtUtc for unscoped invites, or ChatRoomGrant for channel-scoped invites).
 /// </summary>
 public sealed class ChatInvite
 {
@@ -423,15 +424,43 @@ public sealed class ChatInvite
 
     public string Note { get; set; } = string.Empty;
 
+    /// <summary>Lowercase room slug without '#' or ':domain' (e.g. "rtd"); null means an unscoped global chat invite.</summary>
+    public string? RoomAlias { get; set; }
+
+    /// <summary>Maximum number of redemptions; null means unlimited until expired or revoked, 1 means single-use.</summary>
+    public int? MaxUses { get; set; }
+
+    public int UseCount { get; set; }
+
     public Guid? IssuedByUserAccountId { get; set; }
 
     public DateTimeOffset IssuedAtUtc { get; set; }
 
-    public DateTimeOffset ExpiresAtUtc { get; set; }
+    /// <summary>Null means the invite never expires until revoked.</summary>
+    public DateTimeOffset? ExpiresAtUtc { get; set; }
 
     public Guid? RedeemedByUserAccountId { get; set; }
 
     public DateTimeOffset? RedeemedAtUtc { get; set; }
+
+    public DateTimeOffset? RevokedAtUtc { get; set; }
+}
+
+/// <summary>
+/// A channel-scoped chat entitlement granted to a specific Bifrost account, typically via a channel-scoped <see cref="ChatInvite"/>.
+/// Active grants have <see cref="RevokedAtUtc"/> equal to null.
+/// </summary>
+public sealed class ChatRoomGrant
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    public Guid UserAccountId { get; set; }
+
+    public string RoomAlias { get; set; } = string.Empty;
+
+    public Guid? SourceInviteId { get; set; }
+
+    public DateTimeOffset GrantedAtUtc { get; set; }
 
     public DateTimeOffset? RevokedAtUtc { get; set; }
 }

@@ -841,7 +841,7 @@ namespace Bifrost.Web.Data.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
-                    b.Property<DateTimeOffset>("ExpiresAtUtc")
+                    b.Property<DateTimeOffset?>("ExpiresAtUtc")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<DateTimeOffset>("IssuedAtUtc")
@@ -849,6 +849,9 @@ namespace Bifrost.Web.Data.Migrations
 
                     b.Property<Guid?>("IssuedByUserAccountId")
                         .HasColumnType("uuid");
+
+                    b.Property<int?>("MaxUses")
+                        .HasColumnType("integer");
 
                     b.Property<string>("Note")
                         .IsRequired()
@@ -866,10 +869,18 @@ namespace Bifrost.Web.Data.Migrations
                         .IsConcurrencyToken()
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("RoomAlias")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.Property<string>("TokenHash")
                         .IsRequired()
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
+
+                    b.Property<int>("UseCount")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer");
 
                     b.HasKey("Id");
 
@@ -881,6 +892,43 @@ namespace Bifrost.Web.Data.Migrations
                         .IsUnique();
 
                     b.ToTable("ChatInvites");
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.ChatRoomGrant", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("GrantedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("RevokedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RoomAlias")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid?>("SourceInviteId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("UserAccountId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RoomAlias");
+
+                    b.HasIndex("SourceInviteId");
+
+                    b.HasIndex("UserAccountId", "RoomAlias")
+                        .IsUnique()
+                        .HasDatabaseName("UX_ChatRoomGrants_UserAccountId_RoomAlias_Live")
+                        .HasFilter("\"RevokedAtUtc\" IS NULL");
+
+                    b.ToTable("ChatRoomGrants");
                 });
 
             modelBuilder.Entity("Bifrost.Web.Domain.Motion", b =>
@@ -2289,6 +2337,20 @@ namespace Bifrost.Web.Data.Migrations
                         .WithMany()
                         .HasForeignKey("RedeemedByUserAccountId")
                         .OnDelete(DeleteBehavior.SetNull);
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.ChatRoomGrant", b =>
+                {
+                    b.HasOne("Bifrost.Web.Domain.ChatInvite", null)
+                        .WithMany()
+                        .HasForeignKey("SourceInviteId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("Bifrost.Web.Domain.UserAccount", null)
+                        .WithMany()
+                        .HasForeignKey("UserAccountId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Bifrost.Web.Domain.Motion", b =>

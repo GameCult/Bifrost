@@ -1,0 +1,432 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Bifrost.Web.Data;
+using Bifrost.Web.Domain;
+using Bifrost.Web.Features.Invites;
+using Bifrost.Web.Features.Oidc;
+using Bifrost.Web.Tests.Support;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Bifrost.Web.Tests;
+
+public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) : IClassFixture<TestWebApplicationFactory>
+{
+    private static readonly Regex Link = new("https://localhost/invite#([A-Za-z0-9_-]+)", RegexOptions.Compiled);
+
+    private HttpClient Client() => factory.CreateClient(new WebApplicationFactoryClientOptions
+    {
+        AllowAutoRedirect = false,
+        BaseAddress = new Uri("https://localhost"),
+        HandleCookies = true
+    });
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("   ", null)]
+    [InlineData("rtd", "rtd")]
+    [InlineData("#RTD", "rtd")]
+    [InlineData("  #room_1.dev-test  ", "room_1.dev-test")]
+    public void NormalizeRoomAlias_normalizes_valid_values(string? raw, string? expected)
+    {
+        Assert.Equal(expected, ChatInviteService.NormalizeRoomAlias(raw));
+    }
+
+    [Theory]
+    [InlineData("#")]
+    [InlineData("rtd:gamecult.org")]
+    [InlineData("#rtd:gamecult.org")]
+    [InlineData("_leading")]
+    [InlineData("bad space")]
+    [InlineData("bad/slash")]
+    public void NormalizeRoomAlias_rejects_invalid_values(string raw)
+    {
+        Assert.Throws<ArgumentException>(() => ChatInviteService.NormalizeRoomAlias(raw));
+    }
+
+    [Fact]
+    public void NormalizeRoomAlias_rejects_over_64_characters()
+    {
+        Assert.Throws<ArgumentException>(() => ChatInviteService.NormalizeRoomAlias(new string('a', 65)));
+        Assert.Equal(new string('a', 64), ChatInviteService.NormalizeRoomAlias(new string('a', 64)));
+    }
+
+    [Fact]
+    public async Task Multi_use_channel_invite_caps_redemptions_and_allows_mid_flight_revocation()
+    {
+        using var host = new HeimdallHost();
+        string token;
+        Guid inviteId;
+        using (var scope = host.Services.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var (invite, minted) = await service.MintAsync(
+                Guid.NewGuid(),
+                "rtd rally",
+                roomAlias: "#RTD",
+                maxUses: 2,
+                lifetime: null,
+                CancellationToken.None);
+            token = minted;
+            inviteId = invite.Id;
+            Assert.Equal("rtd", invite.RoomAlias);
+            Assert.Null(invite.ExpiresAtUtc);
+            Assert.Equal(2, invite.MaxUses);
+            Assert.Equal(0, invite.UseCount);
+        }
+
+        var jar = $"{ChatInviteService.CookieName}={token}";
+
+        // Account 1 & 2 redeem -> both get ChatRoomGrant("rtd"), UseCount reaches 2.
+        var first = HeimdallShapes.NewAccountId();
+        var second = HeimdallShapes.NewAccountId();
+        foreach (var heimdallId in new[] { first, second })
+        {
+            var attempt = await host.StartAsync(cookieHeader: jar);
+            var done = await host.CompleteWithHeaderAsync(attempt.Nonce, host.CodeFor(attempt, heimdallId), $"{attempt.CookieName}={attempt.Cookie}; {jar}");
+            Assert.True(done.SignedIn);
+        }
+
+        var firstAccount = await host.Account(first);
+        var secondAccount = await host.Account(second);
+        Assert.NotNull(firstAccount);
+        Assert.NotNull(secondAccount);
+        Assert.Null(firstAccount!.ChatInvitedAtUtc);
+        Assert.Null(secondAccount!.ChatInvitedAtUtc);
+
+        await host.Db(async db =>
+        {
+            var row = await db.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId);
+            Assert.Equal(2, row.UseCount);
+            Assert.Null(row.RedeemedAtUtc);
+
+            var grants = await db.ChatRoomGrants.AsNoTracking().Where(x => x.SourceInviteId == inviteId).ToListAsync();
+            Assert.Equal(2, grants.Count);
+            Assert.All(grants, g => Assert.Equal("rtd", g.RoomAlias));
+            Assert.Contains(grants, g => g.UserAccountId == firstAccount.Id);
+            Assert.Contains(grants, g => g.UserAccountId == secondAccount.Id);
+
+            Assert.Contains(await db.AuditEvents.AsNoTracking().Select(x => x.Action).ToListAsync(), a => a == "chat.room_grant.granted");
+        });
+
+        // Exhausted invite is no longer live; 3rd account is refused.
+        using (var scope = host.Services.CreateScope())
+        {
+            Assert.False(await scope.ServiceProvider.GetRequiredService<ChatInviteService>().IsLiveAsync(token, CancellationToken.None));
+        }
+
+        var third = HeimdallShapes.NewAccountId();
+        var thirdAttempt = await host.StartAsync(cookieHeader: jar);
+        var thirdDone = await host.CompleteWithHeaderAsync(thirdAttempt.Nonce, host.CodeFor(thirdAttempt, third), $"{thirdAttempt.CookieName}={thirdAttempt.Cookie}; {jar}");
+        Assert.True(thirdDone.SignedIn);
+        var thirdAccount = await host.Account(third);
+        await host.Db(async db =>
+        {
+            Assert.Equal(2, (await db.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId)).UseCount);
+            Assert.False(await db.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == thirdAccount!.Id));
+        });
+
+        // Partially used unlimited invite can be revoked mid-flight without harming existing grants.
+        string unlimitedToken;
+        Guid unlimitedId;
+        using (var scope = host.Services.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var (invite, minted) = await service.MintAsync(Guid.NewGuid(), "rally open", "rtd", maxUses: null, lifetime: null, CancellationToken.None);
+            unlimitedToken = minted;
+            unlimitedId = invite.Id;
+        }
+
+        var fourth = HeimdallShapes.NewAccountId();
+        var fourthAttempt = await host.StartAsync(cookieHeader: $"{ChatInviteService.CookieName}={unlimitedToken}");
+        await host.CompleteWithHeaderAsync(fourthAttempt.Nonce, host.CodeFor(fourthAttempt, fourth), $"{fourthAttempt.CookieName}={fourthAttempt.Cookie}; {ChatInviteService.CookieName}={unlimitedToken}");
+
+        using (var scope = host.Services.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            Assert.True(await service.RevokeAsync(unlimitedId, Guid.NewGuid(), CancellationToken.None));
+            Assert.False(await service.IsLiveAsync(unlimitedToken, CancellationToken.None));
+        }
+
+        var fifth = HeimdallShapes.NewAccountId();
+        var fifthAttempt = await host.StartAsync(cookieHeader: $"{ChatInviteService.CookieName}={unlimitedToken}");
+        await host.CompleteWithHeaderAsync(fifthAttempt.Nonce, host.CodeFor(fifthAttempt, fifth), $"{fifthAttempt.CookieName}={fifthAttempt.Cookie}; {ChatInviteService.CookieName}={unlimitedToken}");
+
+        var fourthAccount = await host.Account(fourth);
+        var fifthAccount = await host.Account(fifth);
+        await host.Db(async db =>
+        {
+            var row = await db.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == unlimitedId);
+            Assert.Equal(1, row.UseCount);
+            Assert.NotNull(row.RevokedAtUtc);
+            Assert.True(await db.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == fourthAccount!.Id && x.RoomAlias == "rtd" && x.RevokedAtUtc == null));
+            Assert.False(await db.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == fifthAccount!.Id));
+        });
+    }
+
+    [Fact]
+    public async Task Same_account_redeeming_channel_invite_twice_is_idempotent_and_spends_once()
+    {
+        using var host = new HeimdallHost();
+        string token;
+        Guid inviteId;
+        using (var scope = host.Services.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var (invite, minted) = await service.MintAsync(Guid.NewGuid(), "rtd idempotent", "rtd", maxUses: 5, lifetime: null, CancellationToken.None);
+            token = minted;
+            inviteId = invite.Id;
+        }
+
+        var heimdallId = HeimdallShapes.NewAccountId();
+        var jar = $"{ChatInviteService.CookieName}={token}";
+
+        var firstAttempt = await host.StartAsync(cookieHeader: jar);
+        await host.CompleteWithHeaderAsync(firstAttempt.Nonce, host.CodeFor(firstAttempt, heimdallId), $"{firstAttempt.CookieName}={firstAttempt.Cookie}; {jar}");
+
+        var secondAttempt = await host.StartAsync(cookieHeader: jar);
+        await host.CompleteWithHeaderAsync(secondAttempt.Nonce, host.CodeFor(secondAttempt, heimdallId), $"{secondAttempt.CookieName}={secondAttempt.Cookie}; {jar}");
+
+        var account = await host.Account(heimdallId);
+        await host.Db(async db =>
+        {
+            var row = await db.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId);
+            Assert.Equal(1, row.UseCount);
+
+            var grants = await db.ChatRoomGrants.AsNoTracking().Where(x => x.UserAccountId == account!.Id).ToListAsync();
+            var grant = Assert.Single(grants);
+            Assert.Equal("rtd", grant.RoomAlias);
+        });
+    }
+
+    [Fact]
+    public async Task Members_page_mints_channel_scoped_unlimited_never_expiring_invite_and_routes_to_chat_cta()
+    {
+        var admin = Client();
+        var membersHtml = await (await admin.GetAsync("/App/Members")).Content.ReadAsStringAsync();
+        var antiforgery = Regex.Match(membersHtml, "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"").Groups[1].Value;
+        Assert.True(antiforgery.Length > 0);
+
+        using var minted = await admin.PostAsync("/App/Members?handler=Invite", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["__RequestVerificationToken"] = antiforgery,
+            ["Input.Note"] = "RTD community rally",
+            ["Input.RoomAlias"] = "#RTD",
+            ["Input.MaxUses"] = "",
+            ["Input.Expiry"] = "never"
+        }));
+        Assert.Equal(HttpStatusCode.OK, minted.StatusCode);
+        var mintedHtml = await minted.Content.ReadAsStringAsync();
+        var token = Link.Match(mintedHtml).Groups[1].Value;
+        Assert.True(token.Length > 0);
+
+        var listing = await (await admin.GetAsync("/App/Members")).Content.ReadAsStringAsync();
+        Assert.Contains("#rtd", listing);
+        Assert.Contains("0 / ∞", listing);
+        Assert.Contains("Never", listing);
+
+        // Invalid room alias or non-positive max uses is refused with ModelState error.
+        using var badRoom = await admin.PostAsync("/App/Members?handler=Invite", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["__RequestVerificationToken"] = antiforgery,
+            ["Input.Note"] = "bad room",
+            ["Input.RoomAlias"] = "bad:room",
+            ["Input.Expiry"] = "14d"
+        }));
+        Assert.Equal(HttpStatusCode.OK, badRoom.StatusCode);
+        Assert.Contains("Channel alias must be", await badRoom.Content.ReadAsStringAsync());
+
+        // POST /invite redirects to sign-in with returnUrl=/invite/accepted?room=rtd
+        var visitor = Client();
+        using var opened = await visitor.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
+        Assert.Equal("/auth/sign-in?returnUrl=%2Finvite%2Faccepted%3Froom%3Drtd", opened.Headers.Location!.OriginalString);
+
+        // GET /invite/accepted?room=rtd renders CTA + no-store; invalid ?room= is ignored safely.
+        using var accepted = await visitor.GetAsync("/invite/accepted?room=rtd");
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+        Assert.Contains("no-store", accepted.Headers.CacheControl?.ToString());
+        var acceptedHtml = await accepted.Content.ReadAsStringAsync();
+        Assert.Contains("Invite accepted — open GameCult Chat", acceptedHtml);
+        Assert.Contains("#rtd", acceptedHtml);
+        Assert.Contains("https://chat.gamecult.org", acceptedHtml);
+
+        using var badQuery = await visitor.GetAsync("/invite/accepted?room=evil:domain");
+        Assert.Equal(HttpStatusCode.OK, badQuery.StatusCode);
+        var badQueryHtml = await badQuery.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("evil:domain", badQueryHtml);
+        Assert.Contains("https://chat.gamecult.org", badQueryHtml);
+    }
+
+    [Fact]
+    public async Task Google_invite_sign_in_works_with_multi_use_channel_invite_and_redirects_to_accepted_cta()
+    {
+        using var host = new HeimdallHost();
+        string token;
+        using (var scope = host.Services.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var (_, minted) = await service.MintAsync(Guid.NewGuid(), "google rtd", "rtd", maxUses: null, lifetime: null, CancellationToken.None);
+            token = minted;
+        }
+
+        // Open the invite link so POST /invite sets the cookie and returnUrl -> /invite/accepted?room=rtd
+        using var client = host.NewClient();
+        using var opened = await client.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
+        var signInLocation = opened.Headers.Location!.OriginalString;
+        Assert.Equal("/auth/sign-in?returnUrl=%2Finvite%2Faccepted%3Froom%3Drtd", signInLocation);
+
+        var jar = $"{ChatInviteService.CookieName}={token}";
+        var accountId = HeimdallShapes.NewAccountId();
+        var attempt = await host.StartAsync(
+            provider: "google",
+            returnUrl: "/invite/accepted?room=rtd",
+            cookieHeader: jar);
+
+        var startBody = JsonDocument.Parse(host.Heimdall.StartBodies[^1]).RootElement;
+        Assert.Equal("invite", startBody.GetProperty("firstLoginGrant").GetString());
+
+        var done = await host.CompleteWithHeaderAsync(
+            attempt.Nonce,
+            host.CodeFor(attempt, accountId),
+            $"{attempt.CookieName}={attempt.Cookie}; {jar}");
+
+        Assert.True(done.SignedIn);
+        Assert.Equal("/invite/accepted?room=rtd", done.Response.Headers.Location!.OriginalString);
+
+        var account = await host.Account(accountId);
+        Assert.NotNull(account);
+        Assert.Null(account!.ChatInvitedAtUtc);
+        await host.Db(async db =>
+        {
+            var row = await db.ChatInvites.AsNoTracking().SingleAsync(x => x.TokenHash == ChatInviteService.Hash(token));
+            Assert.Equal(1, row.UseCount);
+            var grant = await db.ChatRoomGrants.AsNoTracking().SingleAsync(x => x.UserAccountId == account.Id);
+            Assert.Equal("rtd", grant.RoomAlias);
+            Assert.Null(grant.RevokedAtUtc);
+        });
+    }
+}
+
+public sealed class ChannelScopedOidcTests : IClassFixture<OidcWebApplicationFactory>
+{
+    private readonly OidcWebApplicationFactory _factory;
+
+    public ChannelScopedOidcTests(OidcWebApplicationFactory factory) => _factory = factory;
+
+    private HttpClient NewClient() => _factory.CreateClient(new WebApplicationFactoryClientOptions
+    {
+        AllowAutoRedirect = false,
+        HandleCookies = true,
+        BaseAddress = new Uri("https://localhost")
+    });
+
+    [Fact]
+    public async Task Account_with_only_ChatRoomGrant_passes_oidc_until_revoked()
+    {
+        string token;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var (_, minted) = await invites.MintAsync(Guid.NewGuid(), "oidc rtd", "rtd", maxUses: null, lifetime: null, CancellationToken.None);
+            token = minted;
+        }
+
+        using var client = NewClient();
+        using var opened = await client.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
+
+        var identity = $"rtd-{Guid.NewGuid():N}";
+        using var registered = await RegistrationKit.RegisterAsync(client, identity, agree: true);
+        Assert.Equal(HttpStatusCode.OK, registered.StatusCode);
+        var accountId = _factory.AccountId(identity);
+
+        // Verify standing: only ChatRoomGrant("rtd"), no Estate, no ChatInvitedAtUtc.
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var snapshot = await ChatEntitlements.ResolveByAccountIdAsync(db, accountId, CancellationToken.None);
+            Assert.NotNull(snapshot);
+            Assert.True(snapshot!.CanChat);
+            Assert.True(snapshot.ScopedOnly);
+            Assert.False(snapshot.UnscopedChatInvite);
+            Assert.Empty(snapshot.Estates);
+            Assert.Equal(["rtd"], snapshot.Rooms);
+        }
+
+        // Complete OIDC authorize + token + userinfo.
+        var verifier = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(48));
+        var state = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(24));
+        var nonce = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(24));
+        var challenge = Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+        var authPath = "/connect/authorize?response_type=code" +
+            $"&client_id={Uri.EscapeDataString(OidcTestKit.ClientId)}" +
+            $"&redirect_uri={Uri.EscapeDataString(OidcTestKit.RedirectUri)}" +
+            "&scope=openid%20profile" +
+            $"&state={state}&nonce={nonce}&code_challenge={challenge}&code_challenge_method=S256";
+
+        var authResponse = await client.GetAsync(authPath);
+        for (var hops = 0; hops < 4 && authResponse.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.Found; hops++)
+        {
+            var next = authResponse.Headers.Location!;
+            if (next.GetLeftPart(UriPartial.Path).StartsWith(OidcTestKit.RedirectUri, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            authResponse.Dispose();
+            authResponse = await client.GetAsync(next.IsAbsoluteUri ? next.PathAndQuery : next.OriginalString);
+        }
+
+        var callbackQuery = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(authResponse.Headers.Location!.Query);
+        var code = callbackQuery["code"].ToString();
+        Assert.False(string.IsNullOrEmpty(code));
+
+        using var tokenRequest = new HttpRequestMessage(HttpMethod.Post, "/connect/token");
+        tokenRequest.Headers.Authorization = new AuthenticationHeaderValue(
+            "Basic",
+            Convert.ToBase64String(Encoding.ASCII.GetBytes($"{OidcTestKit.ClientId}:{_factory.Kit.ClientSecret}")));
+        tokenRequest.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["grant_type"] = "authorization_code",
+            ["code"] = code,
+            ["redirect_uri"] = OidcTestKit.RedirectUri,
+            ["code_verifier"] = verifier
+        });
+        using var bare = NewClient();
+        using var tokenResponse = await bare.SendAsync(tokenRequest);
+        Assert.Equal(HttpStatusCode.OK, tokenResponse.StatusCode);
+        var tokens = await tokenResponse.Content.ReadFromJsonAsync<JsonElement>();
+        var accessToken = tokens.GetProperty("access_token").GetString()!;
+
+        using var userinfoReq = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        userinfoReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var userinfoRes = await bare.SendAsync(userinfoReq);
+        Assert.Equal(HttpStatusCode.OK, userinfoRes.StatusCode);
+
+        // Revoke the ChatRoomGrant -> ChatRefusalAsync refuses with NotInvitedDescription and userinfo returns 403.
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var grant = await db.ChatRoomGrants.SingleAsync(x => x.UserAccountId == accountId && x.RevokedAtUtc == null);
+            grant.RevokedAtUtc = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+
+            var refusal = await OidcEndpoints.ChatRefusalAsync(db, accountId.ToString("D"), CancellationToken.None);
+            Assert.Equal(OidcEndpoints.NotInvitedDescription, refusal);
+        }
+
+        using var deniedInfoReq = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        deniedInfoReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var deniedInfoRes = await bare.SendAsync(deniedInfoReq);
+        Assert.Equal(HttpStatusCode.Forbidden, deniedInfoRes.StatusCode);
+    }
+}

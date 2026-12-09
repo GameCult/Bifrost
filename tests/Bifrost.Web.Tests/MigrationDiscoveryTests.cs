@@ -34,6 +34,7 @@ public sealed class MigrationDiscoveryTests
         "20261114140000_AddAccountMergeNoticeAcks",
         "20261127120000_AddChatInvites",
         "20261203120000_DropAccountMergeTables",
+        "20261209120000_AddChannelScopedInvites",
     ];
 
     // Database.GetMigrations() reads assembly metadata only; no connection is opened.

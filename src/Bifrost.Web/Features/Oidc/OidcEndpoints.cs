@@ -3,6 +3,7 @@ using Microsoft.AspNetCore;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
 using Bifrost.Web.Features.Desk;
+using Bifrost.Web.Features.Invites;
 using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Registration;
 using Bifrost.Web.Features.Shared;
@@ -102,11 +103,21 @@ public static class OidcEndpoints
             _ => [Destinations.AccessToken]
         });
 
-        // Chat is by invitation: a chat token goes only to an invited account or an Active member, and an account that is neither is not
-        // sent on to agree to a notice. Read again at token and userinfo time by ChatRefusalAsync; a desk token asks no invite.
-        if (!IsDeskToken(principal) && !Bifrost.Web.Features.Invites.ChatInviteService.IsInvited(account))
+        // Chat is by invitation: a chat token goes only to an account with chat standing (estate, unscoped invite, or room grant),
+        // and an account without standing is not sent on to agree to a notice. Read again at token and userinfo time by ChatRefusalAsync; a desk token asks no invite.
+        if (!IsDeskToken(principal))
         {
-            return Deny(Errors.AccessDenied, NotInvitedDescription);
+            var entitlements = await ChatEntitlements.ResolveByAccountIdAsync(db, account.Id, http.RequestAborted)
+                ?? await ChatEntitlements.ResolveAsync(db, account, http.RequestAborted);
+            if (entitlements.Status == "suspended")
+            {
+                return Deny(Errors.AccessDenied, SuspendedDescription);
+            }
+
+            if (!entitlements.CanChat)
+            {
+                return Deny(Errors.AccessDenied, NotInvitedDescription);
+            }
         }
 
         // The training notice is the chat's: a desk token is not a chat token and needs no receipt (Meta's ruling, 2026-11-11).
@@ -166,8 +177,8 @@ public static class OidcEndpoints
 
     /// <summary>
     /// The one reading of "this subject may still chat", shared by the token and userinfo endpoints and the logout reconciler:
-    /// null when they may, else the description of why not. The account exists, its membership is not Suspended (absent, pending
-    /// or Active all chat), and, for a chat token (not a desk token), it is invited (ChatInvitedAtUtc or Active) and holds a live receipt for the notice version in force. Re-read on every call.
+    /// null when they may, else the description of why not. The account exists, its membership is not Suspended, and, for a chat
+    /// token (not a desk token), it has chat standing in <see cref="ChatEntitlements"/> and holds a live receipt for the notice version in force. Re-read on every call.
     /// </summary>
     internal static async Task<string?> ChatRefusalAsync(BifrostDbContext db, string? subject, CancellationToken cancellationToken, bool deskToken = false)
     {
@@ -176,10 +187,8 @@ public static class OidcEndpoints
             return SuspendedDescription;
         }
 
-        var account = await db.UserAccounts.AsNoTracking()
-            .Include(x => x.Membership)
-            .SingleOrDefaultAsync(x => x.Id == accountId, cancellationToken);
-        if (account is null || account.Membership?.Status == MembershipStatus.Suspended)
+        var entitlements = await ChatEntitlements.ResolveByAccountIdAsync(db, accountId, cancellationToken);
+        if (entitlements is null || entitlements.Status == "suspended")
         {
             return SuspendedDescription;
         }
@@ -189,7 +198,7 @@ public static class OidcEndpoints
             return null;
         }
 
-        if (!Bifrost.Web.Features.Invites.ChatInviteService.IsInvited(account))
+        if (!entitlements.CanChat)
         {
             return NotInvitedDescription;
         }

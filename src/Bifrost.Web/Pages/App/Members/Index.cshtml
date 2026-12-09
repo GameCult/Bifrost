@@ -24,7 +24,15 @@
             @if (Model.MintedLink is not null)
             {
                 <div class="callout success" role="status">
-                    Invite link, shown once. Send it to one person; it works for 14 days and one account.
+                    Invite link, shown once.
+                    @if (Model.MintedInvite is { } minted)
+                    {
+                        <span>
+                            Scope: @(minted.RoomAlias is { Length: > 0 } room ? $"#{room}" : "Full chat") ·
+                            Uses: @(minted.MaxUses?.ToString() ?? "∞") ·
+                            Expires: @(minted.ExpiresAtUtc is { } exp ? $"{exp:dd MMM yyyy HH:mm} UTC" : "Never").
+                        </span>
+                    }
                     <p><code>@Model.MintedLink</code></p>
                 </div>
             }
@@ -35,6 +43,25 @@
                         <label asp-for="Input.Note"></label>
                         <input asp-for="Input.Note" />
                         <span asp-validation-for="Input.Note"></span>
+                    </div>
+                    <div class="field">
+                        <label asp-for="Input.RoomAlias"></label>
+                        <input asp-for="Input.RoomAlias" placeholder="e.g. rtd (blank = full chat)" />
+                        <span asp-validation-for="Input.RoomAlias"></span>
+                    </div>
+                    <div class="field">
+                        <label asp-for="Input.MaxUses"></label>
+                        <input asp-for="Input.MaxUses" type="number" min="1" placeholder="blank = 1 (full) or ∞ (channel)" />
+                        <span asp-validation-for="Input.MaxUses"></span>
+                    </div>
+                    <div class="field">
+                        <label asp-for="Input.Expiry"></label>
+                        <select asp-for="Input.Expiry">
+                            <option value="14d">14 days</option>
+                            <option value="30d">30 days</option>
+                            <option value="never">Never</option>
+                        </select>
+                        <span asp-validation-for="Input.Expiry"></span>
                     </div>
                 </div>
                 <div class="panel-actions">
@@ -271,6 +298,8 @@
                 <thead>
                     <tr>
                         <th>For</th>
+                        <th>Scope</th>
+                        <th>Uses</th>
                         <th>Issued</th>
                         <th>Expires</th>
                         <th></th>
@@ -281,8 +310,10 @@
                     {
                         <tr>
                             <td>@invite.Note</td>
+                            <td>@(invite.RoomAlias is { Length: > 0 } room ? $"#{room}" : "Full chat")</td>
+                            <td>@invite.UseCount / @(invite.MaxUses?.ToString() ?? "∞")</td>
                             <td>@invite.IssuedAtUtc.ToString("dd MMM yyyy HH:mm") UTC</td>
-                            <td>@invite.ExpiresAtUtc.ToString("dd MMM yyyy HH:mm") UTC</td>
+                            <td>@(invite.ExpiresAtUtc is { } exp ? $"{exp:dd MMM yyyy HH:mm} UTC" : "Never")</td>
                             <td>
                                 <form method="post" asp-page-handler="RevokeInvite" asp-route-inviteId="@invite.Id">
                                     <button class="button secondary" type="submit">Revoke</button>
