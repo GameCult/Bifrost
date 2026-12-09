@@ -13,6 +13,7 @@ using Bifrost.Web.Tests.Support;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.Tokens;
 
 namespace Bifrost.Web.Tests;
 
@@ -114,6 +115,7 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
             Assert.Contains(grants, g => g.UserAccountId == secondAccount.Id);
 
             Assert.Contains(await db.AuditEvents.AsNoTracking().Select(x => x.Action).ToListAsync(), a => a == "chat.room_grant.granted");
+            return true;
         });
 
         // Exhausted invite is no longer live; 3rd account is refused.
@@ -131,6 +133,7 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
         {
             Assert.Equal(2, (await db.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == inviteId)).UseCount);
             Assert.False(await db.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == thirdAccount!.Id));
+            return true;
         });
 
         // Partially used unlimited invite can be revoked mid-flight without harming existing grants.
@@ -168,6 +171,7 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
             Assert.NotNull(row.RevokedAtUtc);
             Assert.True(await db.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == fourthAccount!.Id && x.RoomAlias == "rtd" && x.RevokedAtUtc == null));
             Assert.False(await db.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == fifthAccount!.Id));
+            return true;
         });
     }
 
@@ -203,6 +207,7 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
             var grants = await db.ChatRoomGrants.AsNoTracking().Where(x => x.UserAccountId == account!.Id).ToListAsync();
             var grant = Assert.Single(grants);
             Assert.Equal("rtd", grant.RoomAlias);
+            return true;
         });
     }
 
@@ -312,6 +317,7 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
             var grant = await db.ChatRoomGrants.AsNoTracking().SingleAsync(x => x.UserAccountId == account.Id);
             Assert.Equal("rtd", grant.RoomAlias);
             Assert.Null(grant.RevokedAtUtc);
+            return true;
         });
     }
 }
