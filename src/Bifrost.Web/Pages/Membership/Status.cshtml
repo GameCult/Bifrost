@@ -24,6 +24,29 @@
         <p class="muted">@Model.StatusMessage</p>
     </div>
 
+    @if (!string.IsNullOrEmpty(Model.Notice))
+    {
+        <div class="callout success" role="status">@Model.Notice</div>
+    }
+
+    @if (Model.Actor.UserAccount is not null && Model.Actor.Membership?.Status != MembershipStatus.Suspended)
+    {
+        <form method="post" asp-page-handler="DisplayName" class="callout">
+            <div class="field">
+                <label asp-for="DisplayNameInput">Display name</label>
+                <input asp-for="DisplayNameInput" maxlength="80" />
+                <span asp-validation-for="DisplayNameInput"></span>
+            </div>
+            <div class="panel-actions">
+                <button class="button" type="submit">Save display name</button>
+            </div>
+        </form>
+    }
+    else if (!ViewData.ModelState.IsValid)
+    {
+        <div asp-validation-summary="All" class="callout warning" role="alert"></div>
+    }
+
     @if (Model.CanManageLogins)
     {
         <div class="panel-actions">

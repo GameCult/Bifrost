@@ -857,12 +857,16 @@ public sealed class HeimdallAuthService(
         }
         else
         {
-            userAccount.DisplayName = displayName;
+            if (string.IsNullOrWhiteSpace(userAccount.DisplayName))
+            {
+                userAccount.DisplayName = displayName;
+            }
+
             userAccount.LastSeenAtUtc = now;
             userAccount.MemberProfile ??= new MemberProfile
             {
                 UserAccountId = userAccount.Id,
-                Nickname = displayName,
+                Nickname = userAccount.DisplayName,
                 Headline = $"Verified through Heimdall {provider}",
                 UpdatedAtUtc = now
             };
@@ -881,8 +885,11 @@ public sealed class HeimdallAuthService(
             }
         }
 
-        userAccount.MemberProfile!.Nickname = displayName;
-        userAccount.MemberProfile.UpdatedAtUtc = now;
+        if (string.IsNullOrWhiteSpace(userAccount.MemberProfile!.Nickname))
+        {
+            userAccount.MemberProfile.Nickname = userAccount.DisplayName;
+            userAccount.MemberProfile.UpdatedAtUtc = now;
+        }
         await bifrostIdentityService.EnsureIdentityAsync(
             userAccount,
             displayName,

@@ -122,6 +122,7 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<ICurrentBifrostActorAccessor, CurrentBifrostActorAccessor>();
 builder.Services.AddScoped<AuditTrailService>();
 builder.Services.AddScoped<Bifrost.Web.Features.Membership.MembershipSuspensionService>();
+builder.Services.AddScoped<DisplayNameService>();
 builder.Services.AddScoped<DashboardSnapshotService>();
 builder.Services.AddScoped<MembershipSynchronizationService>();
 builder.Services.AddScoped<BifrostIdentityService>();
@@ -444,63 +445,6 @@ app.MapPost("/invite", async (HttpContext httpContext, Bifrost.Web.Features.Invi
     }
 
     return Results.Redirect("/auth/sign-in?returnUrl=%2F");
-}).AllowAnonymous();
-
-app.MapGet("/invite/accepted", (HttpContext httpContext, IOptions<InternalChatOptions> internalChatOptions) =>
-{
-    httpContext.Response.Headers.CacheControl = "no-store";
-    string? room = null;
-    var rawRoom = httpContext.Request.Query["room"].ToString();
-    if (!string.IsNullOrWhiteSpace(rawRoom))
-    {
-        try
-        {
-            room = ChatInviteService.NormalizeRoomAlias(rawRoom);
-        }
-        catch (ArgumentException)
-        {
-            room = null;
-        }
-    }
-
-    var chatBaseUrl = string.IsNullOrWhiteSpace(internalChatOptions.Value.ChatBaseUrl)
-        ? "https://chat.gamecult.org"
-        : internalChatOptions.Value.ChatBaseUrl.Trim();
-    var ctaUrl = room is null
-        ? chatBaseUrl
-        : $"{chatBaseUrl.TrimEnd('/')}/#/home/%23{Uri.EscapeDataString(room)}%3Agamecult.org/";
-    var escapedChatUrl = WebUtility.HtmlEncode(ctaUrl);
-    var detail = room is null
-        ? "Your chat invite has been accepted. Sign in on GameCult Chat with your Bifrost account."
-        : $"Your invite for <strong>#{WebUtility.HtmlEncode(room)}</strong> has been accepted. Sign in on GameCult Chat with your Bifrost account to join.";
-
-    return Results.Content($$"""
-        <!doctype html>
-        <html lang="en">
-          <head>
-            <meta charset="utf-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1" />
-            <title>Invite accepted — open GameCult Chat</title>
-            <style>
-              body { margin: 0; min-height: 100svh; display: grid; place-items: center; background: #090908; color: #fff8ef; font-family: system-ui, sans-serif; }
-              main { width: min(92vw, 520px); padding: 28px; border: 1px solid rgba(255,248,239,.16); border-radius: 8px; background: #141110; }
-              h1 { margin: 0 0 12px; font-size: 1.85rem; line-height: 1.1; }
-              p { color: #c7b8ad; line-height: 1.5; }
-              a.cta { display: inline-flex; align-items: center; justify-content: center; margin-top: 16px; min-height: 46px; padding: 0 20px; border-radius: 6px; background: #c43e4f; color: white; text-decoration: none; font-weight: 750; }
-              small { display: block; margin-top: 14px; color: #d9ad66; }
-            </style>
-          </head>
-          <body>
-            <main>
-              <small>GameCult Chat</small>
-              <h1>Invite accepted — open GameCult Chat</h1>
-              <p>{{detail}}</p>
-              <a class="cta" href="{{escapedChatUrl}}">Open GameCult Chat</a>
-            </main>
-          </body>
-        </html>
-        """,
-        "text/html; charset=utf-8");
 }).AllowAnonymous();
 
 app.MapGet("/auth/sign-in", async (HttpContext httpContext, IOptions<GitHubOAuthOptions> gitHubOptions) =>

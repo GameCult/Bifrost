@@ -66,7 +66,11 @@ public sealed class MembershipSynchronizationService(
         {
             userAccount.GitHubLogin = gitHubLogin;
             userAccount.NormalizedGitHubLogin = normalizedLogin;
-            userAccount.DisplayName = string.IsNullOrWhiteSpace(displayName) ? gitHubLogin : displayName;
+            if (string.IsNullOrWhiteSpace(userAccount.DisplayName))
+            {
+                userAccount.DisplayName = string.IsNullOrWhiteSpace(displayName) ? gitHubLogin : displayName;
+            }
+
             userAccount.AvatarUrl = avatarUrl ?? userAccount.AvatarUrl;
             userAccount.LastSeenAtUtc = now;
 
@@ -88,6 +92,7 @@ public sealed class MembershipSynchronizationService(
         if (string.IsNullOrWhiteSpace(userAccount.MemberProfile!.Nickname))
         {
             userAccount.MemberProfile.Nickname = userAccount.DisplayName;
+            userAccount.MemberProfile.UpdatedAtUtc = now;
         }
 
         await bifrostIdentityService.EnsureIdentityAsync(
@@ -113,8 +118,6 @@ public sealed class MembershipSynchronizationService(
                 now,
                 "Default active member role");
         }
-
-        userAccount.MemberProfile!.UpdatedAtUtc = now;
 
         if (promotedFrom is { } before && before != userAccount.Membership!.Status)
         {

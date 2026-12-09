@@ -1,0 +1,66 @@
+@page "/invite/accepted"
+@model Bifrost.Web.Pages.Invite.AcceptedModel
+@{
+    Layout = null;
+}
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Invite accepted — open GameCult Chat</title>
+    <style>
+      body { margin: 0; min-height: 100svh; display: grid; place-items: center; background: #090908; color: #fff8ef; font-family: system-ui, sans-serif; }
+      main { width: min(92vw, 520px); padding: 28px; border: 1px solid rgba(255,248,239,.16); border-radius: 8px; background: #141110; }
+      h1 { margin: 0 0 12px; font-size: 1.85rem; line-height: 1.1; }
+      p { color: #c7b8ad; line-height: 1.5; }
+      a.cta { display: inline-flex; align-items: center; justify-content: center; margin-top: 16px; min-height: 46px; padding: 0 20px; border-radius: 6px; background: #c43e4f; color: white; text-decoration: none; font-weight: 750; }
+      small { display: block; margin-top: 14px; color: #d9ad66; }
+      .name-editor { margin: 18px 0; padding: 14px; border: 1px solid rgba(255,248,239,.14); border-radius: 6px; background: rgba(255,248,239,.03); }
+      .name-editor label { display: block; font-size: .9rem; font-weight: 600; margin-bottom: 6px; color: #fff8ef; }
+      .name-row { display: flex; gap: 8px; flex-wrap: wrap; }
+      .name-row input[type="text"], .name-row input:not([type]) { flex: 1 1 200px; min-height: 40px; padding: 0 10px; border: 1px solid rgba(255,248,239,.22); border-radius: 6px; background: #090908; color: #fff8ef; font: inherit; }
+      .name-row button { min-height: 40px; padding: 0 14px; border: 1px solid rgba(255,248,239,.22); border-radius: 6px; background: rgba(255,248,239,.1); color: #fff8ef; font: inherit; font-weight: 600; cursor: pointer; }
+      .notice { margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; background: rgba(47,111,103,.24); color: #d7f3ee; font-size: .92rem; }
+      .field-validation-error, .validation-summary-errors { display: block; margin-top: 8px; color: #f28b82; font-size: .9rem; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <small>GameCult Chat</small>
+      <h1>Invite accepted — open GameCult Chat</h1>
+      @if (Model.RoomAlias is null)
+      {
+          <p>Your chat invite has been accepted. Sign in on GameCult Chat with your Bifrost account.</p>
+      }
+      else
+      {
+          <p>Your invite for <strong>#@Model.RoomAlias</strong> has been accepted. Sign in on GameCult Chat with your Bifrost account to join.</p>
+      }
+      @if (Model.CanEditDisplayName)
+      {
+          <div class="name-editor">
+              <p>You will appear in chat as <strong>@Model.Actor.DisplayName</strong></p>
+              @if (!string.IsNullOrEmpty(Model.Notice))
+              {
+                  <p class="notice" role="status">@Model.Notice</p>
+              }
+              <form method="post" asp-page-handler="DisplayName">
+                  <input type="hidden" name="Room" value="@Model.RoomAlias" />
+                  <label asp-for="DisplayNameInput">Display name</label>
+                  <div class="name-row">
+                      <input asp-for="DisplayNameInput" maxlength="80" />
+                      <button type="submit">Save display name</button>
+                  </div>
+                  <span asp-validation-for="DisplayNameInput"></span>
+              </form>
+          </div>
+      }
+      else if (!ViewData.ModelState.IsValid)
+      {
+          <div asp-validation-summary="All" role="alert"></div>
+      }
+      <a class="cta" href="@Model.CtaUrl">Open GameCult Chat</a>
+    </main>
+  </body>
+</html>

@@ -3,13 +3,22 @@ using System.Security.Claims;
 using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Shared;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace Bifrost.Web.Pages.Membership;
 
 [Authorize]
-public sealed class StatusModel(ICurrentBifrostActorAccessor actorAccessor) : PageModel
+public sealed class StatusModel(
+    ICurrentBifrostActorAccessor actorAccessor,
+    DisplayNameService displayNameService) : PageModel
 {
+    [BindProperty]
+    public string DisplayNameInput { get; set; } = string.Empty;
+
+    [TempData]
+    public string? Notice { get; set; }
+
     /// <summary>Whether this session belongs to a Heimdall account whose logins the Linked accounts page can manage.</summary>
     public bool CanManageLogins => User.FindFirstValue(BifrostClaimTypes.HeimdallAccountId) is { Length: > 0 };
 
@@ -44,5 +53,25 @@ public sealed class StatusModel(ICurrentBifrostActorAccessor actorAccessor) : Pa
     public async Task OnGetAsync(CancellationToken cancellationToken)
     {
         Actor = await actorAccessor.GetAsync(cancellationToken);
+        DisplayNameInput = Actor.DisplayName;
+    }
+
+    public async Task<IActionResult> OnPostDisplayNameAsync(CancellationToken cancellationToken)
+    {
+        Actor = await actorAccessor.GetAsync(cancellationToken);
+        if (!Actor.IsAuthenticated || Actor.UserAccount is null)
+        {
+            return Challenge();
+        }
+
+        var result = await displayNameService.UpdateAsync(Actor.UserAccount.Id, DisplayNameInput, cancellationToken);
+        if (!result.Succeeded)
+        {
+            ModelState.AddModelError(nameof(DisplayNameInput), result.Error!);
+            return Page();
+        }
+
+        Notice = "Display name updated.";
+        return RedirectToPage();
     }
 }
