@@ -633,7 +633,7 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
             Assert.Equal("rtd", grant.RoomAlias);
             Assert.Null(grant.RevokedAtUtc);
             Assert.True(await verifyDb.AuditEvents.AsNoTracking().AnyAsync(
-                x => x.EntityId == inviteId && x.Action == "chat.room_grant.granted" && x.ActorUserAccountId == accountId));
+                x => x.EntityId == inviteId.ToString() && x.Action == "chat.room_grant.granted" && x.ActorUserAccountId == accountId));
         }
 
         // Second click: already entitled -> 302 straight to Matrix room, UseCount stays 1, no invite cookie.
