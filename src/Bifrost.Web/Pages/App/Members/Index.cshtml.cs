@@ -357,6 +357,14 @@ public sealed class IndexModel(
             return Forbid();
         }
 
+        var displayNameKey = $"{nameof(Profile)}.{nameof(Profile.DisplayName)}";
+        var displayNameValidation = DisplayNameService.Validate(Profile.DisplayName);
+        if (!displayNameValidation.IsValid
+            && ModelState[displayNameKey]?.Errors.Count is null or 0)
+        {
+            ModelState.AddModelError(displayNameKey, displayNameValidation.Error!);
+        }
+
         if (!ModelState.IsValid)
         {
             await LoadAsync(cancellationToken);
@@ -367,7 +375,7 @@ public sealed class IndexModel(
             .Include(x => x.MemberProfile)
             .SingleAsync(x => x.Id == Actor.UserAccount.Id, cancellationToken);
 
-        user.DisplayName = Profile.DisplayName.Trim();
+        user.DisplayName = displayNameValidation.CleanedName;
         user.MemberProfile ??= new MemberProfile
         {
             UserAccountId = user.Id,
@@ -486,7 +494,7 @@ public sealed class IndexModel(
 
     public sealed class UpdateProfileInput
     {
-        [Required, StringLength(200)]
+        [Required, StringLength(DisplayNameService.MaxLength)]
         [Display(Name = "Display name")]
         public string DisplayName { get; set; } = string.Empty;
 

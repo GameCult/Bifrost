@@ -1,9 +1,25 @@
 @using Bifrost.Web.Features.Membership
+@using Bifrost.Web.Features.Shared
 @using System.Security.Claims
+@inject ICurrentBifrostActorAccessor ActorAccessor
 @{
-    var gitHubLogin = Context.User.FindFirst(BifrostClaimTypes.GitHubLogin)?.Value
-        ?? Context.User.FindFirst(ClaimTypes.Name)?.Value
-        ?? "guest";
+    var isAuthenticated = User.Identity?.IsAuthenticated == true;
+    var sessionLabel = "guest";
+    if (isAuthenticated)
+    {
+        var actor = await ActorAccessor.GetAsync(Context.RequestAborted);
+        sessionLabel = actor.UserAccount is { } account
+            ? (!string.IsNullOrWhiteSpace(actor.DisplayName)
+                ? actor.DisplayName
+                : (!string.IsNullOrWhiteSpace(account.DisplayName)
+                    ? account.DisplayName
+                    : (!string.IsNullOrWhiteSpace(account.GitHubLogin)
+                        ? account.GitHubLogin
+                        : (Context.User.FindFirst(ClaimTypes.Name)?.Value ?? "guest"))))
+            : (Context.User.FindFirst(BifrostClaimTypes.GitHubLogin)?.Value
+                ?? Context.User.FindFirst(ClaimTypes.Name)?.Value
+                ?? "guest");
+    }
 }
 <!DOCTYPE html>
 <html lang="en">
@@ -43,9 +59,9 @@
             </nav>
 
             <div class="session-meta">
-                @if (User.Identity?.IsAuthenticated == true)
+                @if (isAuthenticated)
                 {
-                    <span class="session-pill">@gitHubLogin</span>
+                    <span class="session-pill">@sessionLabel</span>
                     <form method="post" action="/auth/sign-out">
                         <button class="button ghost" type="submit">Sign out</button>
                     </form>

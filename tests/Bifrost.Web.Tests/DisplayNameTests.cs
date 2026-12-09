@@ -358,6 +358,8 @@ public sealed class DisplayNameTests(TestWebApplicationFactory factory) : IClass
         var landedHtml = await landed.Content.ReadAsStringAsync();
         Assert.Contains("Display name updated.", landedHtml);
         Assert.Contains("Deru Vens", landedHtml);
+        Assert.Contains("<span class=\"session-pill\">Deru Vens</span>", landedHtml);
+        Assert.DoesNotContain("Deadname Example", landedHtml);
 
         await host.Db(async db =>
         {
@@ -446,6 +448,8 @@ public sealed class DisplayNameTests(TestWebApplicationFactory factory) : IClass
     [InlineData("Bad\nName")]
     [InlineData("Bad\rName")]
     [InlineData("Trailing\n")]
+    [InlineData("Null\0Byte")]
+    [InlineData("Tab\tChar")]
     [InlineData("Evil\u202EName")]
     [InlineData("LeftToRight\u200EMark")]
     [InlineData("ArabicLetter\u061CMark")]
@@ -459,6 +463,141 @@ public sealed class DisplayNameTests(TestWebApplicationFactory factory) : IClass
     public async Task Validation_rejects_over_80_chars_without_writing_db()
     {
         await AssertRejectedOnBothPagesAsync(new string('x', 81));
+    }
+
+    [Fact]
+    public async Task Boundary_80_chars_and_unicode_display_names_are_accepted()
+    {
+        var maxLen = new string('x', 80);
+        Assert.True(DisplayNameService.Validate(maxLen).IsValid);
+        Assert.Equal(maxLen, DisplayNameService.Validate($"  {maxLen}  ").CleanedName);
+
+        var unicode = "Metacrat めたみつ";
+        var unicodeValidation = DisplayNameService.Validate(unicode);
+        Assert.True(unicodeValidation.IsValid);
+        Assert.Equal(unicode, unicodeValidation.CleanedName);
+
+        var identity = $"ok-{Guid.NewGuid():N}"[..20];
+        Guid accountId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var account = new UserAccount
+            {
+                BifrostIdentity = identity,
+                NormalizedBifrostIdentity = identity,
+                DisplayName = "Initial",
+                MemberProfile = new MemberProfile { Nickname = "Initial" },
+                Membership = new Bifrost.Web.Domain.Membership { Status = MembershipStatus.Authenticated }
+            };
+            db.UserAccounts.Add(account);
+            await db.SaveChangesAsync();
+            accountId = account.Id;
+        }
+
+        using var client = CookieClient(factory, bifrostIdentity: identity);
+        foreach (var candidate in new[] { maxLen, unicode })
+        {
+            using var getRes = await client.GetAsync("/Membership/Status");
+            Assert.Equal(HttpStatusCode.OK, getRes.StatusCode);
+            var token = ExtractAntiforgeryToken(await getRes.Content.ReadAsStringAsync());
+
+            using var postRes = await client.PostAsync("/Membership/Status?handler=DisplayName", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["__RequestVerificationToken"] = token,
+                ["DisplayNameInput"] = candidate
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, postRes.StatusCode);
+
+            using var verifyScope = factory.Services.CreateScope();
+            var db = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var reloaded = await db.UserAccounts.AsNoTracking().SingleAsync(x => x.Id == accountId);
+            Assert.Equal(candidate, reloaded.DisplayName);
+        }
+    }
+
+    [Theory]
+    [InlineData("../../evil")]
+    [InlineData("<script>alert(1)</script>")]
+    public async Task Post_invite_accepted_with_malicious_room_redirects_safely_without_reflection(string maliciousRoom)
+    {
+        var identity = $"room-{Guid.NewGuid():N}"[..20];
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            db.UserAccounts.Add(new UserAccount
+            {
+                BifrostIdentity = identity,
+                NormalizedBifrostIdentity = identity,
+                DisplayName = "Before",
+                MemberProfile = new MemberProfile { Nickname = "Before" },
+                Membership = new Bifrost.Web.Domain.Membership { Status = MembershipStatus.Authenticated }
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = CookieClient(factory, bifrostIdentity: identity);
+        using var getRes = await client.GetAsync("/invite/accepted");
+        Assert.Equal(HttpStatusCode.OK, getRes.StatusCode);
+        var token = ExtractAntiforgeryToken(await getRes.Content.ReadAsStringAsync());
+
+        using var postRes = await client.PostAsync("/invite/accepted?handler=DisplayName", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["__RequestVerificationToken"] = token,
+            ["Room"] = maliciousRoom,
+            ["DisplayNameInput"] = "After"
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, postRes.StatusCode);
+        Assert.Equal("/invite/accepted", postRes.Headers.Location!.OriginalString);
+
+        using var landed = await client.GetAsync(postRes.Headers.Location);
+        Assert.Equal(HttpStatusCode.OK, landed.StatusCode);
+        var html = await landed.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(maliciousRoom, html, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("href=\"https://chat.gamecult.org\"", html);
+        Assert.Contains("You will appear in chat as <strong>After</strong>", html);
+    }
+
+    [Fact]
+    public async Task App_members_profile_update_enforces_display_name_service_validation()
+    {
+        var identity = $"mem-{Guid.NewGuid():N}"[..20];
+        Guid accountId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var account = new UserAccount
+            {
+                BifrostIdentity = identity,
+                NormalizedBifrostIdentity = identity,
+                DisplayName = "Member Stable",
+                MemberProfile = new MemberProfile { Nickname = "Member Stable" },
+                Membership = new Bifrost.Web.Domain.Membership { Status = MembershipStatus.Active, ApprovedAtUtc = DateTimeOffset.UtcNow }
+            };
+            db.UserAccounts.Add(account);
+            await db.SaveChangesAsync();
+            accountId = account.Id;
+        }
+
+        using var client = CookieClient(factory, bifrostIdentity: identity);
+        foreach (var bad in new[] { new string('z', 81), "Bad\nName", "Evil\u202EName", "   " })
+        {
+            using var getRes = await client.GetAsync("/App/Members");
+            Assert.Equal(HttpStatusCode.OK, getRes.StatusCode);
+            var token = ExtractAntiforgeryToken(await getRes.Content.ReadAsStringAsync());
+
+            using var postRes = await client.PostAsync("/App/Members?handler=UpdateProfile", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["__RequestVerificationToken"] = token,
+                ["Profile.DisplayName"] = bad,
+                ["Profile.Nickname"] = "Member Stable"
+            }));
+            Assert.Equal(HttpStatusCode.OK, postRes.StatusCode);
+
+            using var verifyScope = factory.Services.CreateScope();
+            var db = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            Assert.Equal("Member Stable", (await db.UserAccounts.AsNoTracking().SingleAsync(x => x.Id == accountId)).DisplayName);
+        }
     }
 
     private async Task AssertRejectedOnBothPagesAsync(string badInput)
