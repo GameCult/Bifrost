@@ -10,9 +10,11 @@ using Bifrost.Web.Domain;
 using Bifrost.Web.Features.Invites;
 using Bifrost.Web.Features.Oidc;
 using Bifrost.Web.Tests.Support;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 
 namespace Bifrost.Web.Tests;
@@ -254,20 +256,24 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
         Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
         Assert.Equal("/auth/sign-in?returnUrl=%2Finvite%2Faccepted%3Froom%3Drtd", opened.Headers.Location!.OriginalString);
 
-        // GET /invite/accepted?room=rtd renders CTA + no-store; invalid ?room= is ignored safely.
+        // GET /invite/accepted?room=rtd renders CTA pointing directly to the Matrix room + no-store; invalid ?room= falls back safely.
         using var accepted = await visitor.GetAsync("/invite/accepted?room=rtd");
         Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
         Assert.Contains("no-store", accepted.Headers.CacheControl?.ToString());
         var acceptedHtml = await accepted.Content.ReadAsStringAsync();
         Assert.Contains("Invite accepted — open GameCult Chat", acceptedHtml);
         Assert.Contains("#rtd", acceptedHtml);
-        Assert.Contains("https://chat.gamecult.org", acceptedHtml);
+        Assert.Contains("href=\"https://chat.gamecult.org/#/home/%23rtd%3Agamecult.org/\"", acceptedHtml);
 
         using var badQuery = await visitor.GetAsync("/invite/accepted?room=evil:domain");
         Assert.Equal(HttpStatusCode.OK, badQuery.StatusCode);
         var badQueryHtml = await badQuery.Content.ReadAsStringAsync();
         Assert.DoesNotContain("evil:domain", badQueryHtml);
-        Assert.Contains("https://chat.gamecult.org", badQueryHtml);
+        Assert.Contains("href=\"https://chat.gamecult.org\"", badQueryHtml);
+
+        using var noQuery = await visitor.GetAsync("/invite/accepted");
+        Assert.Equal(HttpStatusCode.OK, noQuery.StatusCode);
+        Assert.Contains("href=\"https://chat.gamecult.org\"", await noQuery.Content.ReadAsStringAsync());
     }
 
     [Fact]
@@ -319,6 +325,92 @@ public sealed class ChannelScopedInviteTests(TestWebApplicationFactory factory) 
             Assert.Null(grant.RevokedAtUtc);
             return true;
         });
+    }
+
+    [Fact]
+    public async Task Account_with_unscoped_chat_invite_does_not_spend_channel_scoped_invite()
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+        var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+        var now = DateTimeOffset.UtcNow;
+
+        var account = new UserAccount
+        {
+            BifrostIdentity = $"unscoped-{Guid.NewGuid():N}"[..20],
+            NormalizedBifrostIdentity = $"unscoped-{Guid.NewGuid():N}"[..20],
+            DisplayName = "Already Invited",
+            ChatInvitedAtUtc = now,
+            CreatedAtUtc = now,
+            LastSeenAtUtc = now,
+            Membership = new Bifrost.Web.Domain.Membership
+            {
+                Status = MembershipStatus.Authenticated,
+                CreatedAtUtc = now
+            }
+        };
+        db.UserAccounts.Add(account);
+        await db.SaveChangesAsync();
+
+        var (invite, token) = await invites.MintAsync(Guid.NewGuid(), "rtd single", "rtd", maxUses: 1, lifetime: null, CancellationToken.None);
+
+        var http = new DefaultHttpContext();
+        http.Request.Headers.Cookie = $"{ChatInviteService.CookieName}={token}";
+        await invites.RedeemCarriedAsync(http, account.Id, CancellationToken.None);
+
+        var row = await db.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == invite.Id);
+        Assert.Equal(0, row.UseCount);
+        Assert.Null(row.RedeemedAtUtc);
+        Assert.False(await db.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == account.Id));
+    }
+
+    [Fact]
+    public async Task Suspended_account_carrying_unscoped_and_channel_invites_spends_neither()
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+        var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+        var now = DateTimeOffset.UtcNow;
+        var identity = $"susp-inv-{Guid.NewGuid():N}"[..20];
+
+        var account = new UserAccount
+        {
+            BifrostIdentity = identity,
+            NormalizedBifrostIdentity = identity,
+            DisplayName = "Suspended Account",
+            CreatedAtUtc = now,
+            LastSeenAtUtc = now,
+            Membership = new Bifrost.Web.Domain.Membership
+            {
+                Status = MembershipStatus.Suspended,
+                CreatedAtUtc = now
+            }
+        };
+        db.UserAccounts.Add(account);
+        await db.SaveChangesAsync();
+
+        var (unscopedInvite, unscopedToken) = await invites.MintAsync(Guid.NewGuid(), "global single", CancellationToken.None);
+        var (channelInvite, channelToken) = await invites.MintAsync(Guid.NewGuid(), "rtd single", "rtd", maxUses: 1, lifetime: null, CancellationToken.None);
+
+        foreach (var token in new[] { unscopedToken, channelToken })
+        {
+            var http = new DefaultHttpContext();
+            http.Request.Headers.Cookie = $"{ChatInviteService.CookieName}={token}";
+            await invites.RedeemCarriedAsync(http, account.Id, CancellationToken.None);
+        }
+
+        var reloadedAccount = await db.UserAccounts.AsNoTracking().SingleAsync(x => x.Id == account.Id);
+        Assert.Null(reloadedAccount.ChatInvitedAtUtc);
+
+        var reloadedUnscoped = await db.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == unscopedInvite.Id);
+        Assert.Equal(0, reloadedUnscoped.UseCount);
+        Assert.Null(reloadedUnscoped.RedeemedAtUtc);
+
+        var reloadedChannel = await db.ChatInvites.AsNoTracking().SingleAsync(x => x.Id == channelInvite.Id);
+        Assert.Equal(0, reloadedChannel.UseCount);
+        Assert.Null(reloadedChannel.RedeemedAtUtc);
+
+        Assert.False(await db.ChatRoomGrants.AsNoTracking().AnyAsync(x => x.UserAccountId == account.Id));
     }
 }
 
@@ -434,5 +526,92 @@ public sealed class ChannelScopedOidcTests : IClassFixture<OidcWebApplicationFac
         deniedInfoReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         using var deniedInfoRes = await bare.SendAsync(deniedInfoReq);
         Assert.Equal(HttpStatusCode.Forbidden, deniedInfoRes.StatusCode);
+    }
+
+    [Fact]
+    public async Task Revoking_ChatRoomGrant_causes_logout_reconciler_to_emit_backchannel_logout_and_revoke_authorizations()
+    {
+        using var logoutFactory = new OidcLogoutFactory();
+        string token;
+        using (var scope = logoutFactory.Services.CreateScope())
+        {
+            var invites = scope.ServiceProvider.GetRequiredService<ChatInviteService>();
+            var (_, minted) = await invites.MintAsync(Guid.NewGuid(), "reconciler rtd", "rtd", maxUses: null, lifetime: null, CancellationToken.None);
+            token = minted;
+        }
+
+        using var client = logoutFactory.CreateClient(logoutFactory.HostClientOptions());
+        using var opened = await client.OpenInviteAsync(token);
+        Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
+
+        var identity = $"reconcile-rtd-{Guid.NewGuid():N}";
+        using var registered = await RegistrationKit.RegisterAsync(client, identity, agree: true);
+        Assert.Equal(HttpStatusCode.OK, registered.StatusCode);
+        var accountId = logoutFactory.AccountId(identity);
+        var subject = accountId.ToString("D");
+
+        // Complete OIDC authorize + token so MAS holds a valid OpenIddict authorization.
+        var verifier = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(48));
+        var state = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(24));
+        var challenge = Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+        var response = await client.GetAsync(
+            "/connect/authorize?response_type=code" +
+            $"&client_id={Uri.EscapeDataString(OidcTestKit.ClientId)}" +
+            $"&redirect_uri={Uri.EscapeDataString(OidcTestKit.RedirectUri)}" +
+            $"&scope=openid%20profile&state={state}&nonce=n-{state}" +
+            $"&code_challenge={challenge}&code_challenge_method=S256");
+        for (var hops = 0; hops < 4 && response.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.Found; hops++)
+        {
+            var next = response.Headers.Location!;
+            if (next.GetLeftPart(UriPartial.Path).StartsWith(OidcTestKit.RedirectUri, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            response.Dispose();
+            response = await client.GetAsync(next.IsAbsoluteUri ? next.PathAndQuery : next.OriginalString);
+        }
+
+        var code = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(response.Headers.Location!.Query)["code"].ToString();
+        response.Dispose();
+
+        using var bare = logoutFactory.CreateClient(logoutFactory.HostClientOptions());
+        using var exchange = new HttpRequestMessage(HttpMethod.Post, "/connect/token")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "authorization_code",
+                ["code"] = code,
+                ["redirect_uri"] = OidcTestKit.RedirectUri,
+                ["code_verifier"] = verifier
+            })
+        };
+        exchange.Headers.Authorization = new AuthenticationHeaderValue(
+            "Basic",
+            Convert.ToBase64String(Encoding.ASCII.GetBytes($"{OidcTestKit.ClientId}:{logoutFactory.Kit.ClientSecret}")));
+        using var exchanged = await bare.SendAsync(exchange);
+        Assert.Equal(HttpStatusCode.OK, exchanged.StatusCode);
+
+        Assert.True(logoutFactory.ValidAuthorizations(subject) > 0);
+
+        // Before revocation, reconciler leaves the session alone.
+        await logoutFactory.Reconciler.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Empty(logoutFactory.Mas.LogoutTokens());
+        Assert.True(logoutFactory.ValidAuthorizations(subject) > 0);
+
+        // Revoke the ChatRoomGrant -> reconciler emits back-channel logout and revokes authorizations.
+        using (var scope = logoutFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var grant = await db.ChatRoomGrants.SingleAsync(x => x.UserAccountId == accountId && x.RevokedAtUtc == null);
+            grant.RevokedAtUtc = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        }
+
+        await logoutFactory.Reconciler.ReconcileOnceAsync(CancellationToken.None);
+
+        var logoutToken = new JsonWebToken(Assert.Single(logoutFactory.Mas.LogoutTokens()));
+        Assert.Equal(subject, logoutToken.Subject);
+        Assert.Equal(0, logoutFactory.ValidAuthorizations(subject));
     }
 }

@@ -107,9 +107,8 @@ public static class OidcEndpoints
         // and an account without standing is not sent on to agree to a notice. Read again at token and userinfo time by ChatRefusalAsync; a desk token asks no invite.
         if (!IsDeskToken(principal))
         {
-            var entitlements = await ChatEntitlements.ResolveByAccountIdAsync(db, account.Id, http.RequestAborted)
-                ?? await ChatEntitlements.ResolveAsync(db, account, http.RequestAborted);
-            if (entitlements.Status == "suspended")
+            var entitlements = await ChatEntitlements.ResolveByAccountIdAsync(db, account.Id, http.RequestAborted);
+            if (entitlements is null || entitlements.Status == "suspended")
             {
                 return Deny(Errors.AccessDenied, SuspendedDescription);
             }

@@ -350,20 +350,35 @@ public sealed class OidcFixedIdentityFactory(string identity, MembershipStatus s
     protected override void ConfigureActors(IServiceCollection services)
     {
         services.RemoveAll<ICurrentBifrostActorAccessor>();
-        services.AddScoped<ICurrentBifrostActorAccessor>(_ => new FixedIdentity(FixedAccountId, identity, status));
+        services.AddScoped<ICurrentBifrostActorAccessor>(sp =>
+            new FixedIdentity(sp.GetRequiredService<BifrostDbContext>(), FixedAccountId, identity, status));
     }
 
-    private sealed class FixedIdentity(Guid id, string identity, MembershipStatus status) : ICurrentBifrostActorAccessor
+    private sealed class FixedIdentity(BifrostDbContext db, Guid id, string identity, MembershipStatus status) : ICurrentBifrostActorAccessor
     {
-        public Task<CurrentBifrostActor> GetAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(new CurrentBifrostActor(true, new UserAccount
+        public async Task<CurrentBifrostActor> GetAsync(CancellationToken cancellationToken)
+        {
+            var existing = await db.UserAccounts
+                .AsNoTracking()
+                .Include(x => x.Membership!)
+                    .ThenInclude(x => x.TierSnapshots)
+                .SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
+            if (existing is null)
             {
-                Id = id,
-                BifrostIdentity = identity,
-                NormalizedBifrostIdentity = identity, // as given: the guard, not the fixture, must fold case
-                DisplayName = "Fixed Identity",
-                Membership = new Bifrost.Web.Domain.Membership { Status = status }
-            }));
+                existing = new UserAccount
+                {
+                    Id = id,
+                    BifrostIdentity = identity,
+                    NormalizedBifrostIdentity = identity, // as given: the guard, not the fixture, must fold case
+                    DisplayName = "Fixed Identity",
+                    Membership = new Bifrost.Web.Domain.Membership { Status = status }
+                };
+                db.UserAccounts.Add(existing);
+                await db.SaveChangesAsync(cancellationToken);
+            }
+
+            return new CurrentBifrostActor(true, existing);
+        }
     }
 }
 

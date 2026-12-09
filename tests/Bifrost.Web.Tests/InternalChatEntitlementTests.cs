@@ -74,13 +74,23 @@ public sealed class InternalChatEntitlementTests : IDisposable
         Assert.Equal("Bearer", Assert.Single(missing.Headers.GetValues("WWW-Authenticate")));
         Assert.Contains("no-store", missing.Headers.CacheControl?.ToString());
 
-        // Wrong bearer token -> 401
-        using var wrongReq = new HttpRequestMessage(HttpMethod.Get, "/internal/chat/entitlements/nobody");
-        wrongReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "wrong-secret");
-        using var wrong = await client.SendAsync(wrongReq);
-        Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
-        Assert.Equal("Bearer", Assert.Single(wrong.Headers.GetValues("WWW-Authenticate")));
-        Assert.Contains("no-store", wrong.Headers.CacheControl?.ToString());
+        // Wrong / differing-length / lowercase-scheme bearer tokens -> 401
+        foreach (var header in new[]
+        {
+            "Bearer wrong-secret",
+            "Bearer x",
+            $"Bearer {_token}extra",
+            "Bearer ",
+            $"bearer {_token}"
+        })
+        {
+            using var badReq = new HttpRequestMessage(HttpMethod.Get, "/internal/chat/entitlements/nobody");
+            badReq.Headers.TryAddWithoutValidation("Authorization", header);
+            using var bad = await client.SendAsync(badReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, bad.StatusCode);
+            Assert.Equal("Bearer", Assert.Single(bad.Headers.GetValues("WWW-Authenticate")));
+            Assert.Contains("no-store", bad.Headers.CacheControl?.ToString());
+        }
 
         // Unknown localpart -> 404 + no-store
         using var unknownReq = new HttpRequestMessage(HttpMethod.Get, "/internal/chat/entitlements/does-not-exist");
@@ -88,6 +98,41 @@ public sealed class InternalChatEntitlementTests : IDisposable
         using var unknown = await client.SendAsync(unknownReq);
         Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
         Assert.Contains("no-store", unknown.Headers.CacheControl?.ToString());
+    }
+
+    [Fact]
+    public async Task Uppercase_localpart_lookup_normalizes_and_returns_canonical_lowercase_localpart()
+    {
+        var accountId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            db.UserAccounts.Add(new UserAccount
+            {
+                Id = accountId,
+                BifrostIdentity = "CaseUser",
+                NormalizedBifrostIdentity = "caseuser",
+                DisplayName = "Case User",
+                ChatInvitedAtUtc = now,
+                CreatedAtUtc = now,
+                LastSeenAtUtc = now,
+                Membership = new Bifrost.Web.Domain.Membership
+                {
+                    Status = MembershipStatus.Authenticated,
+                    CreatedAtUtc = now
+                }
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = Client();
+        var payload = await GetEntitlementAsync(client, "CASEUSER");
+        Assert.Equal(accountId.ToString("D"), payload.GetProperty("accountId").GetString());
+        Assert.Equal("caseuser", payload.GetProperty("localpart").GetString());
+        Assert.True(payload.GetProperty("unscopedChatInvite").GetBoolean());
+        Assert.True(payload.GetProperty("canChat").GetBoolean());
+        Assert.False(payload.GetProperty("scopedOnly").GetBoolean());
     }
 
     [Fact]
@@ -280,12 +325,32 @@ public sealed class InternalChatStartupFailureTests
         }
     }
 
+    [Theory]
+    [InlineData("javascript:alert(1)")]
+    [InlineData("/relative/path")]
+    [InlineData("not a valid uri")]
+    public void Invalid_chat_base_url_stops_startup_naming_option(string badUrl)
+    {
+        using var factory = new BadChatBaseUrlFactory(badUrl);
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("Bifrost:InternalChat:ChatBaseUrl", ex.ToString());
+    }
+
     private sealed class BadTokenFactory(string tokenPath) : TestWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             base.ConfigureWebHost(builder);
             builder.UseSetting("Bifrost:InternalChat:TokenPath", tokenPath);
+        }
+    }
+
+    private sealed class BadChatBaseUrlFactory(string chatBaseUrl) : TestWebApplicationFactory
+    {
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.UseSetting("Bifrost:InternalChat:ChatBaseUrl", chatBaseUrl);
         }
     }
 }

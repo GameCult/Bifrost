@@ -466,7 +466,10 @@ app.MapGet("/invite/accepted", (HttpContext httpContext, IOptions<InternalChatOp
     var chatBaseUrl = string.IsNullOrWhiteSpace(internalChatOptions.Value.ChatBaseUrl)
         ? "https://chat.gamecult.org"
         : internalChatOptions.Value.ChatBaseUrl.Trim();
-    var escapedChatUrl = WebUtility.HtmlEncode(chatBaseUrl);
+    var ctaUrl = room is null
+        ? chatBaseUrl
+        : $"{chatBaseUrl.TrimEnd('/')}/#/home/%23{Uri.EscapeDataString(room)}%3Agamecult.org/";
+    var escapedChatUrl = WebUtility.HtmlEncode(ctaUrl);
     var detail = room is null
         ? "Your chat invite has been accepted. Sign in on GameCult Chat with your Bifrost account."
         : $"Your invite for <strong>#{WebUtility.HtmlEncode(room)}</strong> has been accepted. Sign in on GameCult Chat with your Bifrost account to join.";

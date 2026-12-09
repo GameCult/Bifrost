@@ -21,6 +21,7 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
 {
     public const string CookieName = BifrostCookies.HostPrefix + "bifrost_chat_invite";
     public const string EntityType = "ChatInvite";
+    private const string LiveRoomGrantIndex = "UX_ChatRoomGrants_UserAccountId_RoomAlias_Live";
     public static readonly TimeSpan Lifetime = TimeSpan.FromDays(14);
     public static readonly TimeSpan CookieLifetime = TimeSpan.FromHours(1);
 
@@ -162,9 +163,10 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
         http.Response.Cookies.Append(CookieName, token, CookieOptions(CookieLifetime));
 
     /// <summary>
-    /// The one redemption, called after every sign-in. A request carrying the cookie spends the invite onto this account in one save and
-    /// clears the cookie. Accounts that already hold the offered standing keep the invite unspent. Concurrent multi-use redemptions
-    /// retry on <see cref="DbUpdateConcurrencyException"/>; single-use races have one winner.
+    /// The one redemption, called after every sign-in. A request carrying the cookie spends the invite onto this account and
+    /// clears the cookie. Accounts that already hold the offered standing (or unscoped/Estate standing) keep the invite unspent.
+    /// On relational Postgres, multi-use increments execute atomically in SQL inside a transaction; single-use and non-relational
+    /// paths use optimistic concurrency with retry, and duplicate live room grants are absorbed idempotently.
     /// </summary>
     public async Task RedeemCarriedAsync(HttpContext http, Guid accountId, CancellationToken cancellationToken)
     {
@@ -175,8 +177,9 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
 
         http.Response.Cookies.Delete(CookieName, CookieOptions(null));
         var hash = Hash(token);
+        const int maxAttempts = 8;
 
-        for (var attempt = 0; attempt < 3; attempt++)
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             var now = time.GetUtcNow();
             var invite = await db.ChatInvites.SingleOrDefaultAsync(x => x.TokenHash == hash, cancellationToken);
@@ -201,69 +204,111 @@ public sealed partial class ChatInviteService(BifrostDbContext db, AuditTrailSer
                 {
                     return;
                 }
-
-                invite.UseCount++;
-                if (invite.MaxUses == 1)
-                {
-                    invite.RedeemedByUserAccountId = account.Id;
-                    invite.RedeemedAtUtc = now;
-                }
-
-                account.ChatInvitedAtUtc = now;
-                try
-                {
-                    await audit.RecordAsync(account.Id, EntityType, invite.Id, "chat.invite.redeemed", $"Redeemed a chat invite: {invite.Note}", cancellationToken);
-                    return;
-                }
-                catch (DbUpdateConcurrencyException)
-                {
-                    var singleUse = invite.MaxUses == 1;
-                    db.ChangeTracker.Clear();
-                    if (singleUse)
-                    {
-                        return;
-                    }
-                }
             }
             else
             {
-                if (entitlements.Estates.Count > 0 || entitlements.Rooms.Contains(invite.RoomAlias, StringComparer.Ordinal))
+                if (entitlements.UnscopedChatInvite
+                    || entitlements.Estates.Count > 0
+                    || entitlements.Rooms.Contains(invite.RoomAlias, StringComparer.Ordinal))
                 {
                     return;
                 }
+            }
 
-                invite.UseCount++;
-                if (invite.MaxUses == 1)
+            if (db.Database.IsRelational() && invite.MaxUses != 1)
+            {
+                db.Entry(invite).State = EntityState.Detached;
+                await using var tx = await db.Database.BeginTransactionAsync(cancellationToken);
+                var affected = await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE "ChatInvites"
+                    SET "UseCount" = "UseCount" + 1
+                    WHERE "Id" = {invite.Id}
+                      AND "RevokedAtUtc" IS NULL
+                      AND ("ExpiresAtUtc" IS NULL OR "ExpiresAtUtc" > {now})
+                      AND ("MaxUses" IS NULL OR "UseCount" < "MaxUses")
+                    """, cancellationToken);
+                if (affected == 0)
                 {
-                    invite.RedeemedByUserAccountId = account.Id;
-                    invite.RedeemedAtUtc = now;
+                    await tx.RollbackAsync(cancellationToken);
+                    return;
                 }
 
-                db.ChatRoomGrants.Add(new ChatRoomGrant
-                {
-                    UserAccountId = account.Id,
-                    RoomAlias = invite.RoomAlias,
-                    SourceInviteId = invite.Id,
-                    GrantedAtUtc = now
-                });
-
+                var (action, detail) = StageRedemption(invite, account, now, updateInviteRow: false);
                 try
                 {
-                    await audit.RecordAsync(account.Id, EntityType, invite.Id, "chat.room_grant.granted", $"Granted #{invite.RoomAlias} via invite: {invite.Note}", cancellationToken);
+                    await audit.RecordAsync(account.Id, EntityType, invite.Id, action, detail, cancellationToken);
+                    await tx.CommitAsync(cancellationToken);
                     return;
                 }
-                catch (DbUpdateConcurrencyException)
+                catch (DbUpdateException error) when (IsLiveGrantUniqueViolation(error))
                 {
-                    var singleUse = invite.MaxUses == 1;
+                    await tx.RollbackAsync(cancellationToken);
                     db.ChangeTracker.Clear();
-                    if (singleUse)
-                    {
-                        return;
-                    }
+                    return;
                 }
+            }
+
+            var (auditAction, auditDetail) = StageRedemption(invite, account, now, updateInviteRow: true);
+            try
+            {
+                await audit.RecordAsync(account.Id, EntityType, invite.Id, auditAction, auditDetail, cancellationToken);
+                return;
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                var singleUse = invite.MaxUses == 1;
+                db.ChangeTracker.Clear();
+                if (singleUse)
+                {
+                    return;
+                }
+            }
+            catch (DbUpdateException error) when (IsLiveGrantUniqueViolation(error))
+            {
+                db.ChangeTracker.Clear();
+                return;
             }
         }
     }
+
+    private (string Action, string Detail) StageRedemption(
+        ChatInvite invite,
+        UserAccount account,
+        DateTimeOffset now,
+        bool updateInviteRow)
+    {
+        if (updateInviteRow)
+        {
+            invite.UseCount++;
+            if (invite.MaxUses == 1)
+            {
+                invite.RedeemedByUserAccountId = account.Id;
+                invite.RedeemedAtUtc = now;
+            }
+        }
+
+        if (invite.RoomAlias is null)
+        {
+            account.ChatInvitedAtUtc = now;
+            return ("chat.invite.redeemed", $"Redeemed a chat invite: {invite.Note}");
+        }
+
+        db.ChatRoomGrants.Add(new ChatRoomGrant
+        {
+            UserAccountId = account.Id,
+            RoomAlias = invite.RoomAlias,
+            SourceInviteId = invite.Id,
+            GrantedAtUtc = now
+        });
+        return ("chat.room_grant.granted", $"Granted #{invite.RoomAlias} via invite: {invite.Note}");
+    }
+
+    private static bool IsLiveGrantUniqueViolation(DbUpdateException error) =>
+        error.InnerException is Npgsql.PostgresException
+        {
+            SqlState: Npgsql.PostgresErrorCodes.UniqueViolation,
+            ConstraintName: LiveRoomGrantIndex
+        };
 
     private static CookieOptions CookieOptions(TimeSpan? maxAge) => new()
     {

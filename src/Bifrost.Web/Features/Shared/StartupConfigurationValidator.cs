@@ -82,6 +82,8 @@ public sealed class StartupConfigurationValidator(
             failures.Add("Bifrost:Registration:Limits:FallbackPermits must be at least 1 and FallbackWindow must be positive.");
         }
 
+        ValidateInternalChat(internalChatOptions?.Value, failures);
+
         if (hostEnvironment.IsDevelopment() || hostEnvironment.IsEnvironment("Testing"))
         {
             Refuse(failures);
@@ -260,6 +262,23 @@ public sealed class StartupConfigurationValidator(
             {
                 failures.Add("Desk:Attribution:Operator must not also be a steward.");
             }
+        }
+    }
+
+    private void ValidateInternalChat(InternalChatOptions? internalChat, List<string> failures)
+    {
+        if (internalChat is null || string.IsNullOrWhiteSpace(internalChat.ChatBaseUrl))
+        {
+            return;
+        }
+
+        var allowHttp = hostEnvironment.IsDevelopment() || hostEnvironment.IsEnvironment("Testing");
+        if (!Uri.TryCreate(internalChat.ChatBaseUrl.Trim(), UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttps && !(allowHttp && uri.Scheme == Uri.UriSchemeHttp)))
+        {
+            failures.Add(allowHttp
+                ? "Bifrost:InternalChat:ChatBaseUrl must be an absolute https:// (or http:// in Development/Testing) URI."
+                : "Bifrost:InternalChat:ChatBaseUrl must be an absolute https:// URI.");
         }
     }
 
