@@ -1,5 +1,6 @@
 using Bifrost.Web.Configuration;
 using Bifrost.Web.Features.ConceptVotes;
+using Bifrost.Web.Features.Cosmetics;
 using Bifrost.Web.Features.Registration;
 using Microsoft.Extensions.Options;
 
@@ -17,7 +18,9 @@ public sealed class StartupConfigurationValidator(
     IOptions<DeskOptions> deskOptions,
     IOptions<RegistrationOptions> registrationOptions,
     OidcIssuerOptions? oidcOptions = null,
-    IOptions<InternalChatOptions>? internalChatOptions = null)
+    IOptions<InternalChatOptions>? internalChatOptions = null,
+    IOptions<CosmeticIssuerOptions>? cosmeticIssuerOptions = null,
+    IOptions<ItchOptions>? itchOptions = null)
 {
     public void Validate()
     {
@@ -83,6 +86,8 @@ public sealed class StartupConfigurationValidator(
         }
 
         ValidateInternalChat(internalChatOptions?.Value, failures);
+        ValidateCosmeticIssuer(cosmeticIssuerOptions?.Value, failures);
+        ValidateItch(itchOptions?.Value, failures);
 
         if (hostEnvironment.IsDevelopment() || hostEnvironment.IsEnvironment("Testing"))
         {
@@ -279,6 +284,63 @@ public sealed class StartupConfigurationValidator(
             failures.Add(allowHttp
                 ? "Bifrost:InternalChat:ChatBaseUrl must be an absolute https:// (or http:// in Development/Testing) URI."
                 : "Bifrost:InternalChat:ChatBaseUrl must be an absolute https:// URI.");
+        }
+    }
+
+    private void ValidateCosmeticIssuer(CosmeticIssuerOptions? cosmeticIssuer, List<string> failures)
+    {
+        if (cosmeticIssuer is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = new CosmeticKeyMaterial(
+                cosmeticIssuer,
+                allowInlineSecrets: hostEnvironment.IsDevelopment() || hostEnvironment.IsEnvironment("Testing"));
+        }
+        catch (InvalidOperationException error)
+        {
+            failures.Add(error.Message);
+        }
+    }
+
+    private void ValidateItch(ItchOptions? itch, List<string> failures)
+    {
+        if (itch is null)
+        {
+            return;
+        }
+
+        var allowHttp = hostEnvironment.IsDevelopment() || hostEnvironment.IsEnvironment("Testing");
+        if (string.IsNullOrWhiteSpace(itch.ApiBaseUrl) ||
+            !Uri.TryCreate(itch.ApiBaseUrl.Trim(), UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttps && !(allowHttp && uri.Scheme == Uri.UriSchemeHttp)))
+        {
+            failures.Add(allowHttp
+                ? "Itch:ApiBaseUrl must be an absolute https:// (or http:// in Development/Testing) URI."
+                : "Itch:ApiBaseUrl must be an absolute https:// URI.");
+        }
+
+        if (!itch.HasPartialConfiguration)
+        {
+            return;
+        }
+
+        if (!itch.IsConfigured)
+        {
+            failures.Add("Itch:GameId and Itch:ApiKeyFile (or Itch:ApiKey) must both be configured when Itch is enabled.");
+            return;
+        }
+
+        try
+        {
+            _ = itch.ResolveApiKey();
+        }
+        catch (InvalidOperationException error)
+        {
+            failures.Add(error.Message);
         }
     }
 
