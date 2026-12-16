@@ -1148,6 +1148,46 @@ namespace Bifrost.Web.Data.Migrations
                         });
                 });
 
+            modelBuilder.Entity("Bifrost.Web.Domain.ExternalPaymentDispute", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("AmountCoins")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DisputeId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<Guid>("ExternalPaymentReceiptId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)");
+
+                    b.Property<DateTimeOffset>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExternalPaymentReceiptId", "DisputeId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_ExternalPaymentDisputes_ReceiptId_DisputeId");
+
+                    b.ToTable("ExternalPaymentDisputes", t =>
+                        {
+                            t.HasCheckConstraint("CK_ExternalPaymentDisputes_AmountCoins_Positive", "\"AmountCoins\" > 0");
+                        });
+                });
+
             modelBuilder.Entity("Bifrost.Web.Domain.ExternalPaymentReceipt", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1157,6 +1197,9 @@ namespace Bifrost.Web.Data.Migrations
                     b.Property<string>("CheckoutSessionId")
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)");
+
+                    b.Property<long>("DirectRefundedCoins")
+                        .HasColumnType("bigint");
 
                     b.Property<string>("DisputeId")
                         .HasMaxLength(128)
@@ -1206,7 +1249,10 @@ namespace Bifrost.Web.Data.Migrations
                     b.HasIndex("Provider", "ExternalPaymentId")
                         .IsUnique();
 
-                    b.ToTable("ExternalPaymentReceipts");
+                    b.ToTable("ExternalPaymentReceipts", t =>
+                        {
+                            t.HasCheckConstraint("CK_ExternalPaymentReceipts_DirectRefundedCoins_NonNegative", "\"DirectRefundedCoins\" >= 0");
+                        });
                 });
 
             modelBuilder.Entity("Bifrost.Web.Domain.Motion", b =>
@@ -1663,10 +1709,13 @@ namespace Bifrost.Web.Data.Migrations
 
                     b.HasIndex("MembershipId", "Kind", "IsCurrent");
 
-                    b.HasIndex("MembershipId")
+                    b.HasIndex(new[] { "MembershipId" }, "UX_TierSnapshots_MembershipId_CurrentPatron")
                         .IsUnique()
-                        .HasDatabaseName("UX_TierSnapshots_MembershipId_CurrentPatron")
                         .HasFilter("\"Kind\" = 'Patron' AND \"IsCurrent\"");
+
+                    b.HasIndex(new[] { "MembershipId" }, "UX_TierSnapshots_MembershipId_CurrentUser")
+                        .IsUnique()
+                        .HasFilter("\"Kind\" = 'User' AND \"IsCurrent\"");
 
                     b.ToTable("TierSnapshots");
                 });
@@ -2676,6 +2725,15 @@ namespace Bifrost.Web.Data.Migrations
                         .WithOne()
                         .HasForeignKey("Bifrost.Web.Domain.CultCoinWallet", "UserAccountId")
                         .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.ExternalPaymentDispute", b =>
+                {
+                    b.HasOne("Bifrost.Web.Domain.ExternalPaymentReceipt", null)
+                        .WithMany()
+                        .HasForeignKey("ExternalPaymentReceiptId")
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });
 

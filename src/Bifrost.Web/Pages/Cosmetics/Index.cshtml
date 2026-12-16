@@ -59,15 +59,18 @@
                     <span class="pill success">User Estate active</span>
                 </div>
                 <div class="muted" style="margin-top: 0.45rem;">
-                    Net confirmed spend @Model.FormatEur(Model.EstateState.NetConfirmedCoins) (&ge; @Model.FormatEur(Model.EstateState.ThresholdCoins)) &mdash; full GameCult chat standing is active.
+                    Net confirmed spend @Model.FormatEur(Model.EstateState.NetConfirmedCoins) (@Model.FormatCoins(Model.EstateState.NetConfirmedCoins) CC, approx. @Model.FormatUsdApprox(Model.EstateState.NetConfirmedCoins) USD) &ge; @Model.FormatEur(Model.EstateState.ThresholdCoins) (@Model.FormatCoins(Model.EstateState.ThresholdCoins) CC, approx. @Model.FormatUsdApprox(Model.EstateState.ThresholdCoins) USD) &mdash; full GameCult chat standing is active.
                 </div>
             }
             else
             {
                 <strong>@Model.FormatEur(Model.EstateState.NetConfirmedCoins) / @Model.FormatEur(Model.EstateState.ThresholdCoins)</strong>
+                <div class="muted">
+                    @Model.FormatCoins(Model.EstateState.NetConfirmedCoins) / @Model.FormatCoins(Model.EstateState.ThresholdCoins) CC (approx. @Model.FormatUsdApprox(Model.EstateState.NetConfirmedCoins) / @Model.FormatUsdApprox(Model.EstateState.ThresholdCoins) USD)
+                </div>
                 <progress value="@Model.EstateProgressPercent" max="100" style="width: 100%; margin: 0.45rem 0;"></progress>
                 <div class="muted">
-                    @Model.FormatEur(Model.EstateState.ThresholdCoins) cumulative net confirmed spend (Stripe or Itch) unlocks full GameCult chat standing in place.
+                    @Model.FormatEur(Model.EstateState.ThresholdCoins) (@Model.FormatCoins(Model.EstateState.ThresholdCoins) CC, approx. @Model.FormatUsdApprox(Model.EstateState.ThresholdCoins) USD) cumulative net confirmed spend (Stripe or Itch) unlocks full GameCult chat standing in place.
                 </div>
             }
         </div>

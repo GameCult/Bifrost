@@ -11,7 +11,9 @@ using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
 using Bifrost.Web.Features.Cosmetics;
 using Bifrost.Web.Features.Invites;
+using Bifrost.Web.Features.Membership;
 using Bifrost.Web.Features.Patronage;
+using Bifrost.Web.Features.Shared;
 using Bifrost.Web.Tests.Support;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -461,6 +463,204 @@ public sealed partial class Cut28cStripeUiAndUserEstateTests
         Assert.Equal([101, 102], liveSkus);
     }
 
+    [Fact]
+    public async Task Stripe_multiple_distinct_disputes_and_replayed_funds_withdrawn_never_over_reverse()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 16, 18, 0, 0, TimeSpan.Zero));
+        using var factory = new Cut28cWebFactory(clock: clock);
+
+        Guid userId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var user = SeedNativeUser(db, "multi-dispute-pilot", MembershipStatus.Authenticated, clock.GetUtcNow());
+            await db.SaveChangesAsync();
+            userId = user.Id;
+
+            var ledger = scope.ServiceProvider.GetRequiredService<CultCoinLedgerService>();
+            await ledger.CreditFromReceiptAsync(
+                "stripe", "pi_multi_disp_1000", userId, "EUR", 1000, 1000, "cs_md", "checkout", CancellationToken.None);
+        }
+
+        using var client = CreateCookieClient(factory, anonymous: true);
+        long nowUnix = clock.GetUtcNow().ToUnixTimeSeconds();
+
+        using var dispA = await SendStripeWebhookAsync(
+            client,
+            BuildDisputePayload("charge.dispute.created", "dp_a", "pi_multi_disp_1000", 400, "needs_response", "eur", nowUnix),
+            nowUnix);
+        Assert.Equal(HttpStatusCode.Accepted, dispA.StatusCode);
+
+        using var dispB = await SendStripeWebhookAsync(
+            client,
+            BuildDisputePayload("charge.dispute.created", "dp_b", "pi_multi_disp_1000", 400, "needs_response", "eur", nowUnix),
+            nowUnix);
+        Assert.Equal(HttpStatusCode.Accepted, dispB.StatusCode);
+
+        using var dispAWithdrawn = await SendStripeWebhookAsync(
+            client,
+            BuildDisputePayload("charge.dispute.funds_withdrawn", "dp_a", "pi_multi_disp_1000", 400, "under_review", "eur", nowUnix),
+            nowUnix);
+        Assert.Equal(HttpStatusCode.Accepted, dispAWithdrawn.StatusCode);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+        var receipt = await verifyDb.ExternalPaymentReceipts.SingleAsync(x => x.ExternalPaymentId == "pi_multi_disp_1000");
+        Assert.Equal(0L, receipt.DirectRefundedCoins);
+        Assert.Equal(800L, receipt.RefundedCoins);
+
+        var wallet = await verifyDb.CultCoinWallets.SingleAsync(x => x.UserAccountId == userId);
+        Assert.Equal(200L, wallet.BalanceCoins);
+
+        var disputes = await verifyDb.ExternalPaymentDisputes
+            .Where(x => x.ExternalPaymentReceiptId == receipt.Id)
+            .OrderBy(x => x.DisputeId)
+            .ToListAsync();
+        Assert.Equal(2, disputes.Count);
+        Assert.Equal("dp_a", disputes[0].DisputeId);
+        Assert.Equal(400L, disputes[0].AmountCoins);
+        Assert.Equal("under_review", disputes[0].Status);
+        Assert.Equal("dp_b", disputes[1].DisputeId);
+        Assert.Equal(400L, disputes[1].AmountCoins);
+        Assert.Equal("needs_response", disputes[1].Status);
+    }
+
+    [Fact]
+    public async Task Stripe_mixed_direct_refunds_and_disputes_accumulate_independently_in_both_orders()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 16, 18, 0, 0, TimeSpan.Zero));
+        using var factory = new Cut28cWebFactory(clock: clock);
+
+        Guid userAId;
+        Guid userBId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var userA = SeedNativeUser(db, "mix-order-a", MembershipStatus.Authenticated, clock.GetUtcNow());
+            var userB = SeedNativeUser(db, "mix-order-b", MembershipStatus.Authenticated, clock.GetUtcNow());
+            await db.SaveChangesAsync();
+            userAId = userA.Id;
+            userBId = userB.Id;
+
+            var ledger = scope.ServiceProvider.GetRequiredService<CultCoinLedgerService>();
+            await ledger.CreditFromReceiptAsync("stripe", "pi_mix_a", userAId, "EUR", 1000, 1000, "cs_a", "checkout", CancellationToken.None);
+            await ledger.CreditFromReceiptAsync("stripe", "pi_mix_b", userBId, "EUR", 1000, 1000, "cs_b", "checkout", CancellationToken.None);
+        }
+
+        using var client = CreateCookieClient(factory, anonymous: true);
+        long nowUnix = clock.GetUtcNow().ToUnixTimeSeconds();
+
+        // Sequence A: refund 300 -> dp_c 400 -> refund cumulative 500 => RefundedCoins == 900
+        Assert.Equal(HttpStatusCode.Accepted, (await SendStripeWebhookAsync(client, BuildChargeRefundedPayload("pi_mix_a", 300, "eur", nowUnix), nowUnix)).StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, (await SendStripeWebhookAsync(client, BuildDisputePayload("charge.dispute.created", "dp_c", "pi_mix_a", 400, "needs_response", "eur", nowUnix), nowUnix)).StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, (await SendStripeWebhookAsync(client, BuildChargeRefundedPayload("pi_mix_a", 500, "eur", nowUnix), nowUnix)).StatusCode);
+
+        // Sequence B: dp_d 400 -> refund cumulative 300 => RefundedCoins == 700
+        Assert.Equal(HttpStatusCode.Accepted, (await SendStripeWebhookAsync(client, BuildDisputePayload("charge.dispute.created", "dp_d", "pi_mix_b", 400, "needs_response", "eur", nowUnix), nowUnix)).StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, (await SendStripeWebhookAsync(client, BuildChargeRefundedPayload("pi_mix_b", 300, "eur", nowUnix), nowUnix)).StatusCode);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+
+        var receiptA = await verifyDb.ExternalPaymentReceipts.SingleAsync(x => x.ExternalPaymentId == "pi_mix_a");
+        Assert.Equal(500L, receiptA.DirectRefundedCoins);
+        Assert.Equal(900L, receiptA.RefundedCoins);
+        Assert.Equal(100L, (await verifyDb.CultCoinWallets.SingleAsync(x => x.UserAccountId == userAId)).BalanceCoins);
+
+        var receiptB = await verifyDb.ExternalPaymentReceipts.SingleAsync(x => x.ExternalPaymentId == "pi_mix_b");
+        Assert.Equal(300L, receiptB.DirectRefundedCoins);
+        Assert.Equal(700L, receiptB.RefundedCoins);
+        Assert.Equal(300L, (await verifyDb.CultCoinWallets.SingleAsync(x => x.UserAccountId == userBId)).BalanceCoins);
+    }
+
+    [Fact]
+    public async Task Suspended_user_partial_refund_above_threshold_stays_blocked_while_suspended_and_restores_user_estate_on_unsuspend()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 16, 18, 0, 0, TimeSpan.Zero));
+        using var factory = new Cut28cWebFactory(clock: clock);
+
+        Guid userId;
+        Guid adminId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var user = SeedNativeUser(db, "susp-estate-pilot", MembershipStatus.Authenticated, clock.GetUtcNow());
+            var admin = SeedNativeUser(db, "estate-admin", MembershipStatus.Active, clock.GetUtcNow());
+            admin.Membership!.IsPlatformAdmin = true;
+            await db.SaveChangesAsync();
+            userId = user.Id;
+            adminId = admin.Id;
+        }
+
+        using var anonClient = CreateCookieClient(factory, anonymous: true);
+        long nowUnix = clock.GetUtcNow().ToUnixTimeSeconds();
+
+        // €15.00 spend grants User Estate
+        string spend1500 = BuildCheckoutCompletedPayload(
+            "cs_susp_1500", "pi_susp_1500", "eur", 1500, "paid",
+            new Dictionary<string, string>
+            {
+                ["purpose"] = "cultcoin_checkout",
+                ["bifrost_user_account_id"] = userId.ToString("D")
+            },
+            nowUnix);
+        Assert.Equal(HttpStatusCode.Accepted, (await SendStripeWebhookAsync(anonClient, spend1500, nowUnix)).StatusCode);
+
+        // Suspend user
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var suspension = scope.ServiceProvider.GetRequiredService<MembershipSuspensionService>();
+            var adminAccount = await db.UserAccounts.Include(x => x.Membership).SingleAsync(x => x.Id == adminId);
+            var adminActor = new CurrentBifrostActor(true, adminAccount);
+
+            Assert.Equal(
+                SuspensionOutcome.Done,
+                await suspension.SuspendAsync(adminActor, userId, "temporary investigation", CancellationToken.None));
+        }
+
+        // €3.00 partial refund while suspended -> €12.00 net (>= €10.00 threshold)
+        string refund300 = BuildChargeRefundedPayload("pi_susp_1500", amountRefunded: 300, currency: "eur", nowUnix);
+        Assert.Equal(HttpStatusCode.Accepted, (await SendStripeWebhookAsync(anonClient, refund300, nowUnix)).StatusCode);
+
+        // While suspended, ChatEntitlements remains the single authority blocking chat/estates,
+        // while the economic TierSnapshotKind.User standing stays intact.
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var whileSuspended = await ChatEntitlements.ResolveByAccountIdAsync(db, userId, CancellationToken.None);
+            Assert.NotNull(whileSuspended);
+            Assert.Equal("suspended", whileSuspended!.Status);
+            Assert.Empty(whileSuspended.Estates);
+            Assert.False(whileSuspended.CanChat);
+
+            var currentSnapshots = await db.TierSnapshots
+                .Where(x => x.Membership.UserAccountId == userId && x.Kind == TierSnapshotKind.User && x.IsCurrent)
+                .ToListAsync();
+            Assert.Single(currentSnapshots);
+        }
+
+        // Unsuspend -> "user" estate is immediately live again without any manual refresh
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var suspension = scope.ServiceProvider.GetRequiredService<MembershipSuspensionService>();
+            var adminAccount = await db.UserAccounts.Include(x => x.Membership).SingleAsync(x => x.Id == adminId);
+            var adminActor = new CurrentBifrostActor(true, adminAccount);
+
+            Assert.Equal(
+                SuspensionOutcome.Done,
+                await suspension.UnsuspendAsync(adminActor, userId, "investigation cleared", CancellationToken.None));
+
+            var afterUnsuspend = await ChatEntitlements.ResolveByAccountIdAsync(db, userId, CancellationToken.None);
+            Assert.NotNull(afterUnsuspend);
+            Assert.Equal("active", afterUnsuspend!.Status);
+            Assert.Equal(["user"], afterUnsuspend.Estates);
+            Assert.True(afterUnsuspend.CanChat);
+            Assert.False(afterUnsuspend.ScopedOnly);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // 5. User Estate €10.00 (1000 CC) lifecycle + loopback /internal/chat/entitlements + Active member voting weight
     // -------------------------------------------------------------------------
@@ -662,6 +862,8 @@ public sealed partial class Cut28cStripeUiAndUserEstateTests
         Assert.Contains("200 CC", decodedHtml);
         Assert.Contains("$2.16", decodedHtml);
         Assert.Contains("€0.00 / €10.00", decodedHtml);
+        Assert.Contains("0 / 1,000 CC (approx. $0.00 / $10.80 USD)", decodedHtml);
+        Assert.Contains("€10.00 (1,000 CC, approx. $10.80 USD)", decodedHtml);
 
         string afToken = ExtractAntiforgeryToken(html);
 
@@ -698,6 +900,47 @@ public sealed partial class Cut28cStripeUiAndUserEstateTests
         var wallet = await verifyDb.CultCoinWallets.SingleAsync(x => x.UserAccountId == userId);
         Assert.Equal(100L, wallet.BalanceCoins);
         Assert.Single(verifyDb.CosmeticUnlocks, x => x.UserAccountId == userId && x.SkuShortId == 101 && x.RevokedAtUtc == null);
+    }
+
+    [Fact]
+    public async Task Cosmetics_index_user_estate_card_shows_eur_cc_and_approx_usd_when_active()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 16, 18, 0, 0, TimeSpan.Zero));
+        var (issuerSeed, _) = CosmeticTokenTestCodec.GenerateKeyPair();
+        using var factory = new Cut28cWebFactory(
+            clock: clock,
+            issuerKeyId: "k28c",
+            issuerSeedBase64: Convert.ToBase64String(issuerSeed));
+
+        Guid userId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
+            var user = SeedNativeUser(db, "estate-card-user", MembershipStatus.Authenticated, clock.GetUtcNow());
+            await db.SaveChangesAsync();
+            userId = user.Id;
+        }
+
+        using var anonClient = CreateCookieClient(factory, anonymous: true);
+        long nowUnix = clock.GetUtcNow().ToUnixTimeSeconds();
+        string spend1200 = BuildCheckoutCompletedPayload(
+            "cs_card_1200", "pi_card_1200", "eur", 1200, "paid",
+            new Dictionary<string, string>
+            {
+                ["purpose"] = "cultcoin_checkout",
+                ["bifrost_user_account_id"] = userId.ToString("D")
+            },
+            nowUnix);
+        Assert.Equal(HttpStatusCode.Accepted, (await SendStripeWebhookAsync(anonClient, spend1200, nowUnix)).StatusCode);
+
+        using var client = CreateCookieClient(factory, "estate-card-user");
+        using var resp = await client.GetAsync("/Cosmetics");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        string decodedHtml = WebUtility.HtmlDecode(await resp.Content.ReadAsStringAsync());
+
+        Assert.Contains("User Estate active", decodedHtml);
+        Assert.Contains("€12.00 (1,200 CC, approx. $12.96 USD)", decodedHtml);
+        Assert.Contains("€10.00 (1,000 CC, approx. $10.80 USD)", decodedHtml);
     }
 
     [Fact]

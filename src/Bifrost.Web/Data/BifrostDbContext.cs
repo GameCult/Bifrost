@@ -91,6 +91,8 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
 
     public DbSet<ExternalPaymentReceipt> ExternalPaymentReceipts => Set<ExternalPaymentReceipt>();
 
+    public DbSet<ExternalPaymentDispute> ExternalPaymentDisputes => Set<ExternalPaymentDispute>();
+
     public DbSet<CosmeticDeviceBinding> CosmeticDeviceBindings => Set<CosmeticDeviceBinding>();
 
     public DbSet<CosmeticDeviceClaim> CosmeticDeviceClaims => Set<CosmeticDeviceClaim>();
@@ -151,10 +153,12 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
             entity.Property(x => x.Label).HasMaxLength(120);
             entity.Property(x => x.Weight).HasPrecision(18, 2);
             entity.HasIndex(x => new { x.MembershipId, x.Kind, x.IsCurrent });
-            entity.HasIndex(x => x.MembershipId)
+            entity.HasIndex(x => x.MembershipId, "UX_TierSnapshots_MembershipId_CurrentPatron")
                 .IsUnique()
-                .HasDatabaseName("UX_TierSnapshots_MembershipId_CurrentPatron")
                 .HasFilter("\"Kind\" = 'Patron' AND \"IsCurrent\"");
+            entity.HasIndex(x => x.MembershipId, "UX_TierSnapshots_MembershipId_CurrentUser")
+                .IsUnique()
+                .HasFilter("\"Kind\" = 'User' AND \"IsCurrent\"");
             entity.HasOne(x => x.Membership)
                 .WithMany(x => x.TierSnapshots)
                 .HasForeignKey(x => x.MembershipId);
@@ -691,6 +695,8 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
 
         modelBuilder.Entity<ExternalPaymentReceipt>(entity =>
         {
+            entity.ToTable("ExternalPaymentReceipts", t =>
+                t.HasCheckConstraint("CK_ExternalPaymentReceipts_DirectRefundedCoins_NonNegative", "\"DirectRefundedCoins\" >= 0"));
             entity.Property(x => x.Provider).HasMaxLength(32);
             entity.Property(x => x.ExternalPaymentId).HasMaxLength(128);
             entity.Property(x => x.SourceCurrency).HasMaxLength(8);
@@ -701,6 +707,21 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
             entity.HasOne<UserAccount>()
                 .WithMany()
                 .HasForeignKey(x => x.UserAccountId)
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<ExternalPaymentDispute>(entity =>
+        {
+            entity.ToTable("ExternalPaymentDisputes", t =>
+                t.HasCheckConstraint("CK_ExternalPaymentDisputes_AmountCoins_Positive", "\"AmountCoins\" > 0"));
+            entity.Property(x => x.DisputeId).HasMaxLength(128);
+            entity.Property(x => x.Status).HasMaxLength(40);
+            entity.HasIndex(x => new { x.ExternalPaymentReceiptId, x.DisputeId })
+                .IsUnique()
+                .HasDatabaseName("UX_ExternalPaymentDisputes_ReceiptId_DisputeId");
+            entity.HasOne<ExternalPaymentReceipt>()
+                .WithMany()
+                .HasForeignKey(x => x.ExternalPaymentReceiptId)
                 .OnDelete(DeleteBehavior.Restrict);
         });
 

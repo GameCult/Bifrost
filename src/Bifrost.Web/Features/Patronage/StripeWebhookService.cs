@@ -290,34 +290,31 @@ public sealed class StripeWebhookService(
         }
 
         string normalizedPaymentIntentId = paymentIntentId.Trim();
-        var receipt = await dbContext.ExternalPaymentReceipts
-            .AsNoTracking()
-            .SingleOrDefaultAsync(
-                x => x.Provider == "stripe" && x.ExternalPaymentId == normalizedPaymentIntentId,
-                cancellationToken);
-        if (receipt is null)
+        string? currency = ReadString(chargeElement, "currency");
+
+        var reversal = await cultCoinLedger.ProcessDirectRefundAsync(
+            provider: "stripe",
+            externalPaymentId: normalizedPaymentIntentId,
+            cumulativeRefundedCoins: amountRefunded.Value,
+            revocationReason: "stripe_refund",
+            ct: cancellationToken,
+            sourceCurrency: currency);
+
+        if (reversal.Status == CultCoinReversalStatus.ReceiptNotFound)
         {
             return StripeWebhookResult.Ignored(
                 $"Ignored Stripe charge.refunded for non-CultCoin payment intent '{normalizedPaymentIntentId}'.");
         }
 
-        string? currency = ReadString(chargeElement, "currency");
-        if (!string.IsNullOrWhiteSpace(currency) &&
-            !string.Equals(currency, "eur", StringComparison.OrdinalIgnoreCase))
+        if (reversal.Status == CultCoinReversalStatus.InvalidRequest)
         {
-            return StripeWebhookResult.BadRequest($"CultCoin refund currency must be EUR (was '{currency}').");
+            return StripeWebhookResult.BadRequest(reversal.Message);
         }
 
-        var reversal = await cultCoinLedger.ProcessReversalAsync(
-            provider: "stripe",
-            externalPaymentId: normalizedPaymentIntentId,
-            targetCumulativeRefundedCoins: amountRefunded.Value,
-            disputeId: null,
-            disputeStatus: null,
-            revocationReason: "stripe_refund",
-            ct: cancellationToken);
-
-        await userEstateService.RefreshUserEstateAsync(receipt.UserAccountId, cancellationToken);
+        if (reversal.UserAccountId is { } userAccountId)
+        {
+            await userEstateService.RefreshUserEstateAsync(userAccountId, cancellationToken);
+        }
 
         return StripeWebhookResult.Processed(
             reversal.Status == CultCoinReversalStatus.Processed
@@ -344,42 +341,34 @@ public sealed class StripeWebhookService(
 
         string normalizedDisputeId = disputeId.Trim();
         string normalizedPaymentIntentId = paymentIntentId.Trim();
-        string? disputeStatus = ReadString(disputeElement, "status");
+        string disputeStatus = ReadString(disputeElement, "status") ?? string.Empty;
+        string? currency = ReadString(disputeElement, "currency");
 
-        var receipt = await dbContext.ExternalPaymentReceipts
-            .AsNoTracking()
-            .SingleOrDefaultAsync(
-                x => x.Provider == "stripe" && x.ExternalPaymentId == normalizedPaymentIntentId,
-                cancellationToken);
-        if (receipt is null)
+        var reversal = await cultCoinLedger.ProcessDisputeAsync(
+            provider: "stripe",
+            externalPaymentId: normalizedPaymentIntentId,
+            disputeId: normalizedDisputeId,
+            disputeAmountCoins: disputeAmount.Value,
+            disputeStatus: disputeStatus,
+            revocationReason: "stripe_dispute",
+            ct: cancellationToken,
+            sourceCurrency: currency);
+
+        if (reversal.Status == CultCoinReversalStatus.ReceiptNotFound)
         {
             return StripeWebhookResult.Ignored(
                 $"Ignored Stripe dispute '{normalizedDisputeId}' for non-CultCoin payment intent '{normalizedPaymentIntentId}'.");
         }
 
-        string? currency = ReadString(disputeElement, "currency");
-        if (!string.IsNullOrWhiteSpace(currency) &&
-            !string.Equals(currency, "eur", StringComparison.OrdinalIgnoreCase))
+        if (reversal.Status == CultCoinReversalStatus.InvalidRequest)
         {
-            return StripeWebhookResult.BadRequest($"CultCoin dispute currency must be EUR (was '{currency}').");
+            return StripeWebhookResult.BadRequest(reversal.Message);
         }
 
-        // Idempotency across charge.dispute.created and charge.dispute.funds_withdrawn for the same dp_...:
-        // if this dispute id was already applied, update DisputeStatus only and do not add disputeAmount again.
-        long targetRefunded = string.Equals(receipt.DisputeId, normalizedDisputeId, StringComparison.Ordinal)
-            ? receipt.RefundedCoins
-            : Math.Min(receipt.GrossCoins, receipt.RefundedCoins + disputeAmount.Value);
-
-        var reversal = await cultCoinLedger.ProcessReversalAsync(
-            provider: "stripe",
-            externalPaymentId: normalizedPaymentIntentId,
-            targetCumulativeRefundedCoins: targetRefunded,
-            disputeId: normalizedDisputeId,
-            disputeStatus: disputeStatus,
-            revocationReason: "stripe_dispute",
-            ct: cancellationToken);
-
-        await userEstateService.RefreshUserEstateAsync(receipt.UserAccountId, cancellationToken);
+        if (reversal.UserAccountId is { } userAccountId)
+        {
+            await userEstateService.RefreshUserEstateAsync(userAccountId, cancellationToken);
+        }
 
         return StripeWebhookResult.Processed(
             reversal.Status == CultCoinReversalStatus.Processed

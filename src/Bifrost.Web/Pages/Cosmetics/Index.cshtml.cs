@@ -92,6 +92,9 @@ public sealed partial class IndexModel(
     public string FormatEur(long eurCents) =>
         string.Create(CultureInfo.InvariantCulture, $"€{eurCents / 100m:0.00}");
 
+    public string FormatCoins(long coins) =>
+        coins.ToString("N0", CultureInfo.InvariantCulture);
+
     public string FormatSignedEur(long signedEurCents) =>
         signedEurCents >= 0
             ? string.Create(CultureInfo.InvariantCulture, $"+€{signedEurCents / 100m:0.00}")
