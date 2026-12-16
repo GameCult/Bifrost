@@ -47,6 +47,7 @@ public sealed partial class ItchPurchaseClaimService(
     HttpClient httpClient,
     BifrostDbContext db,
     CultCoinLedgerService ledger,
+    UserEstateService userEstate,
     IOptions<ItchOptions> itchOptions,
     IOptions<CosmeticIssuerOptions> cosmeticOptions)
 {
@@ -224,6 +225,11 @@ public sealed partial class ItchPurchaseClaimService(
                 checkoutSessionId: null,
                 note: $"Itch download-key claim (purchase {linkedPurchaseId})",
                 ct: ct);
+
+            if (credit.Status == CultCoinCreditStatus.Credited)
+            {
+                await userEstate.RefreshUserEstateAsync(userAccountId, ct);
+            }
 
             return credit.Status switch
             {

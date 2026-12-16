@@ -1163,6 +1163,7 @@ public sealed class CultCoinAndCosmeticsTests
                             client,
                             sp.GetRequiredService<BifrostDbContext>(),
                             sp.GetRequiredService<CultCoinLedgerService>(),
+                            sp.GetRequiredService<UserEstateService>(),
                             sp.GetRequiredService<IOptions<ItchOptions>>(),
                             sp.GetRequiredService<IOptions<CosmeticIssuerOptions>>());
                     });

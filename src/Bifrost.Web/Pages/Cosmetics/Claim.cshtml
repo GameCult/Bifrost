@@ -1,0 +1,90 @@
+@page
+@model Bifrost.Web.Pages.Cosmetics.ClaimModel
+@{
+    ViewData["Title"] = "Approve game device";
+}
+
+<section class="panel">
+    <div class="panel-header">
+        <div>
+            <span class="eyebrow">RustToDust device link</span>
+            <h1>Approve game device</h1>
+            <p class="panel-intro">
+                Verify the device code shown in RustToDust to bind that device&rsquo;s Ed25519 key to your Bifrost account for cosmetic entitlements.
+            </p>
+        </div>
+        <div class="panel-actions">
+            <a class="button secondary" asp-page="/Cosmetics/Index">Cosmetics shop</a>
+            <a class="button ghost" asp-page="/Cosmetics/Devices">Game devices</a>
+        </div>
+    </div>
+
+    @if (Model.IsSuspended)
+    {
+        <div class="callout warning" role="alert">
+            Suspended accounts cannot approve or deny game device claims.
+        </div>
+    }
+
+    @if (!string.IsNullOrEmpty(Model.Notice))
+    {
+        <div class="callout success" role="status">@Model.Notice</div>
+    }
+
+    @if (!string.IsNullOrEmpty(Model.ErrorMessage))
+    {
+        <div class="callout warning" role="alert">@Model.ErrorMessage</div>
+    }
+
+    @if (!Model.HasSubmittedCode)
+    {
+        <form method="get" class="stack-form" style="max-width: 420px;">
+            <div class="field">
+                <label for="code-input">Device code</label>
+                <input id="code-input" name="code" placeholder="RTD-XXXX-XXXX" autocomplete="off" />
+            </div>
+            <div class="panel-actions">
+                <button class="button" type="submit">Look up code</button>
+            </div>
+        </form>
+    }
+    else if (Model.Claim is null)
+    {
+        <div class="callout warning" role="alert">
+            Device claim code <code>@Model.Code</code> was not found or has already expired and been pruned.
+        </div>
+        <div class="panel-actions">
+            <a class="button secondary" asp-page="/Cosmetics/Claim">Try another code</a>
+        </div>
+    }
+    else
+    {
+        <div class="status-banner">
+            <div class="inline-actions">
+                <span class="pill @Model.ClaimStateTone">@Model.ClaimStateLabel</span>
+                <code>@Model.Claim.UserCode</code>
+            </div>
+            <div>
+                <strong>Device key fingerprint:</strong> <code>@Model.DeviceFingerprint</code>
+            </div>
+            <div class="muted">
+                Expires @Model.Claim.ExpiresAtUtc.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) UTC
+            </div>
+        </div>
+
+        @if (Model.CanActOnClaim)
+        {
+            <div class="panel-actions" style="margin-top: 1.2rem;">
+                <form method="post" asp-page-handler="Approve">
+                    <input type="hidden" name="Code" value="@Model.Claim.UserCode" />
+                    <button class="button" type="submit">Approve device</button>
+                </form>
+
+                <form method="post" asp-page-handler="Deny">
+                    <input type="hidden" name="Code" value="@Model.Claim.UserCode" />
+                    <button class="button danger" type="submit">Deny</button>
+                </form>
+            </div>
+        }
+    }
+</section>

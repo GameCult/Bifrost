@@ -73,7 +73,7 @@ public static class ChatEntitlements
                 false);
         }
 
-        var estates = new List<string>(2);
+        var estates = new List<string>(3);
         if (account.Membership?.Status == MembershipStatus.Active)
         {
             estates.Add("member");
@@ -82,6 +82,11 @@ public static class ChatEntitlements
         if (account.Membership?.TierSnapshots.Any(x => x.Kind == TierSnapshotKind.Patron && x.IsCurrent) == true)
         {
             estates.Add("patron");
+        }
+
+        if (account.Membership?.TierSnapshots.Any(x => x.Kind == TierSnapshotKind.User && x.IsCurrent) == true)
+        {
+            estates.Add("user");
         }
 
         var rawRooms = await db.ChatRoomGrants

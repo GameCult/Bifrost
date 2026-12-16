@@ -1,8 +1,10 @@
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using Bifrost.Web.Configuration;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
+using Bifrost.Web.Features.Cosmetics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -11,8 +13,12 @@ namespace Bifrost.Web.Features.Patronage;
 public sealed class StripeCheckoutService(
     HttpClient httpClient,
     BifrostDbContext dbContext,
-    IOptions<StripeOptions> options)
+    IOptions<StripeOptions> options,
+    IOptions<BifrostHostOptions> hostOptions)
 {
+    public const long MinCultCoinCheckoutCoins = 50L;
+    public const long MaxCultCoinCheckoutCoins = 50_000L;
+    public const string CultCoinCheckoutPurpose = "cultcoin_checkout";
     private static readonly IReadOnlyDictionary<string, StripePatronageProjectPolicy> ProjectPolicies =
         new Dictionary<string, StripePatronageProjectPolicy>(StringComparer.OrdinalIgnoreCase)
         {
@@ -67,6 +73,100 @@ public sealed class StripeCheckoutService(
         }
 
         return StripeCheckoutResult.Created(new Uri(url));
+    }
+
+    public async Task<StripeCheckoutResult> CreateCultCoinCheckoutAsync(
+        Guid userAccountId,
+        long chargeCoins,
+        IReadOnlyList<ushort>? autoFulfillSkus,
+        CancellationToken ct)
+    {
+        var stripeOptions = options.Value;
+        if (!stripeOptions.EnableCheckout || string.IsNullOrWhiteSpace(stripeOptions.SecretKey))
+        {
+            return StripeCheckoutResult.NotConfigured("Stripe checkout is not configured.");
+        }
+
+        if (chargeCoins < MinCultCoinCheckoutCoins || chargeCoins > MaxCultCoinCheckoutCoins)
+        {
+            return StripeCheckoutResult.InvalidRequest(
+                $"CultCoin checkout amount must be between €{MinCultCoinCheckoutCoins / 100m:0.00} and €{MaxCultCoinCheckoutCoins / 100m:0.00} ({MinCultCoinCheckoutCoins}–{MaxCultCoinCheckoutCoins} CC).");
+        }
+
+        var (account, isSuspended) = await CosmeticPersistenceHelpers.LoadAccountAsync(dbContext, userAccountId, ct);
+        if (account is null)
+        {
+            return StripeCheckoutResult.InvalidRequest("Account not found.");
+        }
+
+        if (isSuspended)
+        {
+            return StripeCheckoutResult.InvalidRequest("Suspended accounts cannot purchase CultCoin.");
+        }
+
+        var sortedSkuDefs = new List<CosmeticSkuDefinition>();
+        if (autoFulfillSkus is { Count: > 0 })
+        {
+            var seen = new SortedSet<ushort>();
+            foreach (ushort id in autoFulfillSkus)
+            {
+                if (!CosmeticSkuCatalog.TryGetByShortId(id, out var def))
+                {
+                    return StripeCheckoutResult.InvalidRequest($"Unknown cosmetic SKU short ID {id}.");
+                }
+
+                if (seen.Add(id))
+                {
+                    sortedSkuDefs.Add(def);
+                }
+            }
+
+            sortedSkuDefs.Sort(static (a, b) => a.ShortId.CompareTo(b.ShortId));
+        }
+
+        string baseUrl = string.IsNullOrWhiteSpace(hostOptions.Value.PublicBaseUrl)
+            ? "https://bifrost.gamecult.org"
+            : hostOptions.Value.PublicBaseUrl.TrimEnd('/');
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "v1/checkout/sessions");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", stripeOptions.SecretKey);
+        request.Content = new FormUrlEncodedContent(BuildCultCoinCheckoutForm(baseUrl, userAccountId, chargeCoins, sortedSkuDefs));
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await httpClient.SendAsync(request, ct);
+        }
+        catch (HttpRequestException)
+        {
+            return StripeCheckoutResult.ProviderError("Failed to contact Stripe checkout API.");
+        }
+        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return StripeCheckoutResult.ProviderError("Timed out contacting Stripe checkout API.");
+        }
+
+        using (response)
+        {
+            var body = await response.Content.ReadAsStringAsync(ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                return StripeCheckoutResult.ProviderError(
+                    $"Stripe checkout session creation failed with {(int)response.StatusCode}.");
+            }
+
+            using var json = JsonDocument.Parse(body);
+            var url = json.RootElement.TryGetProperty("url", out var urlElement)
+                ? urlElement.GetString()
+                : null;
+
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                return StripeCheckoutResult.ProviderError("Stripe checkout session response did not include a URL.");
+            }
+
+            return StripeCheckoutResult.Created(new Uri(url));
+        }
     }
 
     private async Task<StripeCheckoutResult> ValidateAsync(
@@ -178,6 +278,42 @@ public sealed class StripeCheckoutService(
         {
             yield return new($"metadata[{key}]", value);
             yield return new($"payment_intent_data[metadata][{key}]", value);
+        }
+    }
+
+    private static IEnumerable<KeyValuePair<string, string>> BuildCultCoinCheckoutForm(
+        string publicBaseUrl,
+        Guid userAccountId,
+        long chargeCoins,
+        IReadOnlyList<CosmeticSkuDefinition> autoFulfillSkus)
+    {
+        string eurLabel = string.Create(CultureInfo.InvariantCulture, $"€{chargeCoins / 100m:0.00}");
+        string productName = autoFulfillSkus.Count switch
+        {
+            1 => $"CultCoin exact checkout ({eurLabel} / {chargeCoins} CC) - {autoFulfillSkus[0].DisplayName}",
+            > 1 => $"CultCoin exact checkout ({eurLabel} / {chargeCoins} CC) - {autoFulfillSkus.Count} cosmetics",
+            _ => $"CultCoin exact checkout ({eurLabel} / {chargeCoins} CC)"
+        };
+
+        string accountIdText = userAccountId.ToString("D");
+        yield return new("mode", "payment");
+        yield return new("success_url", $"{publicBaseUrl}/Cosmetics?checkout=success");
+        yield return new("cancel_url", $"{publicBaseUrl}/Cosmetics?checkout=cancelled");
+        yield return new("client_reference_id", $"cultcoin:{userAccountId:N}:{Guid.NewGuid():N}");
+        yield return new("line_items[0][quantity]", "1");
+        yield return new("line_items[0][price_data][currency]", "eur");
+        yield return new("line_items[0][price_data][unit_amount]", chargeCoins.ToString(CultureInfo.InvariantCulture));
+        yield return new("line_items[0][price_data][product_data][name]", productName);
+        yield return new("metadata[purpose]", CultCoinCheckoutPurpose);
+        yield return new("metadata[bifrost_user_account_id]", accountIdText);
+        yield return new("payment_intent_data[metadata][purpose]", CultCoinCheckoutPurpose);
+        yield return new("payment_intent_data[metadata][bifrost_user_account_id]", accountIdText);
+
+        if (autoFulfillSkus.Count > 0)
+        {
+            string skuList = string.Join(",", autoFulfillSkus.Select(x => x.ShortId));
+            yield return new("metadata[auto_fulfill_skus]", skuList);
+            yield return new("payment_intent_data[metadata][auto_fulfill_skus]", skuList);
         }
     }
 }
