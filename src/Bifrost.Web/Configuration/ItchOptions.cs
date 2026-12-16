@@ -1,24 +1,25 @@
 namespace Bifrost.Web.Configuration;
 
 /// <summary>
-/// Configuration for verifying Itch.io download keys (section <c>Itch</c>).
-/// When unconfigured, startup succeeds and the Itch claim endpoint answers 503.
+/// Configuration for verifying Itch.io download keys via the official Itch.io server-side API v2
+/// (section <c>Itch</c>). When unconfigured, startup succeeds and the Itch claim endpoint answers 503.
+/// Outside Development/Testing, <see cref="ApiKeyFile"/> is required and inline <see cref="ApiKey"/> is refused.
 /// </summary>
 public sealed class ItchOptions
 {
     public const string SectionName = "Itch";
 
-    /// <summary>Path to a file holding the Itch.io server API key.</summary>
+    /// <summary>Path to a file holding the Itch.io server API key (required in production).</summary>
     public string ApiKeyFile { get; set; } = string.Empty;
 
-    /// <summary>Inline Itch.io API key (Development/Testing convenience; <see cref="ApiKeyFile"/> wins when both are set).</summary>
+    /// <summary>Inline Itch.io API key (Development/Testing only; rejected outside Development/Testing).</summary>
     public string ApiKey { get; set; } = string.Empty;
 
     /// <summary>Itch.io numeric game ID for RustToDust.</summary>
     public string GameId { get; set; } = string.Empty;
 
-    /// <summary>Base URL for the Itch.io API (default <c>https://itch.io</c>).</summary>
-    public string ApiBaseUrl { get; set; } = "https://itch.io";
+    /// <summary>Base URL for the Itch.io API v2 (default <c>https://api.itch.io</c>).</summary>
+    public string ApiBaseUrl { get; set; } = "https://api.itch.io";
 
     public bool HasAnyKey =>
         !string.IsNullOrWhiteSpace(ApiKeyFile) || !string.IsNullOrWhiteSpace(ApiKey);

@@ -9,7 +9,7 @@ public sealed record CosmeticWellKnownKeyEntry(
     string KeyId,
     string Algorithm,
     string PublicKeyBase64,
-    string Spec);
+    string CliArg);
 
 public sealed record CosmeticWellKnownKeysResponse(
     string ActiveKeyId,
@@ -163,7 +163,7 @@ public sealed class CosmeticKeyMaterial
         _wellKnown = new CosmeticWellKnownKeysResponse(
             ActiveKeyId,
             orderedKeys,
-            string.Join(",", orderedKeys.Select(x => x.Spec)));
+            string.Join(",", orderedKeys.Select(x => x.CliArg)));
     }
 
     public bool IsConfigured { get; }
@@ -200,6 +200,14 @@ public sealed class CosmeticKeyMaterial
         if (options.UsdToEurConversionRate <= 0m)
         {
             failures.Add($"{CosmeticIssuerOptions.SectionName}:UsdToEurConversionRate must be greater than zero.");
+        }
+
+        if (options.Limits.PerAddressPermits < 1 ||
+            options.Limits.Window <= TimeSpan.Zero ||
+            options.Limits.MaxTrackedKeys < 1)
+        {
+            failures.Add(
+                $"{CosmeticIssuerOptions.SectionName}:Limits:PerAddressPermits and MaxTrackedKeys must be at least 1 and Window must be positive.");
         }
     }
 

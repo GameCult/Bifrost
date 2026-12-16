@@ -7,7 +7,6 @@ using Bifrost.Web.Domain;
 using Bifrost.Web.Features.Shared;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using Org.BouncyCastle.Math.EC.Rfc8032;
 
@@ -46,6 +45,22 @@ public sealed record DeviceClaimApproveResult(
     DeviceClaimApproveStatus Status,
     string Message,
     Guid? BindingId = null);
+
+public enum DeviceClaimDenyStatus
+{
+    Denied,
+    InvalidRequest,
+    NotFound,
+    Expired,
+    AlreadyApproved,
+    AlreadyConsumed,
+    AccountNotFound,
+    AccountSuspended
+}
+
+public sealed record DeviceClaimDenyResult(
+    DeviceClaimDenyStatus Status,
+    string Message);
 
 public enum CosmeticTokenIssueStatus
 {
@@ -101,6 +116,8 @@ public sealed class CosmeticTokenService(
     public static readonly TimeSpan ClaimLifetime = TimeSpan.FromMinutes(10);
     public const int RefreshChallengeLifetimeSeconds = 30;
     public const int MaxFutureChallengeSkewSeconds = 5;
+    private const string LiveDeviceBindingIndex = "UX_CosmeticDeviceBindings_DevicePublicKey_Live";
+    private const int MaxDeviceBindAttempts = 3;
 
     // Distinct domain tags so a signature for one flow can never replay against another.
     private static ReadOnlySpan<byte> ClaimPopDomainTag => "rtd.bifrost.claim.v1\0"u8;
@@ -184,6 +201,8 @@ public sealed class CosmeticTokenService(
         }
 
         var now = time.GetUtcNow();
+        await PruneExpiredUnapprovedClaimsAsync(now, ct);
+
         var expiresAt = now + ClaimLifetime;
         string userCode = GenerateUserCode();
 
@@ -225,142 +244,154 @@ public sealed class CosmeticTokenService(
 
         string normalizedCode = userCode.Trim().ToUpperInvariant();
 
-        var account = await db.UserAccounts
-            .AsNoTracking()
-            .Include(x => x.Membership)
-            .SingleOrDefaultAsync(x => x.Id == userAccountId, ct);
+        var (account, isSuspended) = await CosmeticPersistenceHelpers.LoadAccountAsync(db, userAccountId, ct);
         if (account is null)
         {
             return new DeviceClaimApproveResult(DeviceClaimApproveStatus.AccountNotFound, "Account not found.");
         }
 
-        if (account.Membership?.Status == MembershipStatus.Suspended)
+        if (isSuspended)
         {
             return new DeviceClaimApproveResult(DeviceClaimApproveStatus.AccountSuspended, "Suspended accounts cannot approve device claims.");
         }
 
         var now = time.GetUtcNow();
-        await using var tx = await BeginRelationalTransactionAsync(ct);
+        DeviceClaimApproveResult? earlyResult = null;
+        CosmeticDeviceClaim? pendingClaim = null;
 
+        var bound = await BindDeviceCoreAsync(
+            userAccountId,
+            label: "Game client",
+            now,
+            prepareAsync: async token =>
+            {
+                pendingClaim = await db.CosmeticDeviceClaims.SingleOrDefaultAsync(x => x.UserCode == normalizedCode, token);
+                if (pendingClaim is null)
+                {
+                    earlyResult = new DeviceClaimApproveResult(DeviceClaimApproveStatus.NotFound, "Device claim not found.");
+                    return null;
+                }
+
+                if (pendingClaim.DeniedAtUtc is not null)
+                {
+                    earlyResult = new DeviceClaimApproveResult(DeviceClaimApproveStatus.Denied, "Device claim was denied.");
+                    return null;
+                }
+
+                if (pendingClaim.ConsumedAtUtc is not null)
+                {
+                    earlyResult = new DeviceClaimApproveResult(DeviceClaimApproveStatus.AlreadyConsumed, "Device claim has already been consumed.");
+                    return null;
+                }
+
+                if (pendingClaim.ExpiresAtUtc <= now)
+                {
+                    earlyResult = new DeviceClaimApproveResult(DeviceClaimApproveStatus.Expired, "Device claim has expired.");
+                    return null;
+                }
+
+                if (pendingClaim.ApprovedAtUtc is not null)
+                {
+                    if (pendingClaim.ApprovedByUserAccountId != userAccountId)
+                    {
+                        earlyResult = new DeviceClaimApproveResult(
+                            DeviceClaimApproveStatus.AlreadyApprovedByAnotherUser,
+                            "Device claim was already approved by another account.");
+                        return null;
+                    }
+
+                    var existingBinding = await db.CosmeticDeviceBindings
+                        .AsNoTracking()
+                        .SingleOrDefaultAsync(
+                            x => x.UserAccountId == userAccountId &&
+                                 x.DevicePublicKeyBase64 == pendingClaim.DevicePublicKeyBase64 &&
+                                 x.RevokedAtUtc == null,
+                            token);
+                    earlyResult = new DeviceClaimApproveResult(
+                        DeviceClaimApproveStatus.Approved,
+                        "Device claim already approved.",
+                        existingBinding?.Id);
+                    return null;
+                }
+
+                return pendingClaim.DevicePublicKeyBase64;
+            },
+            onBindingStaged: binding =>
+            {
+                pendingClaim!.ApprovedByUserAccountId = userAccountId;
+                pendingClaim.ApprovedAtUtc = now;
+                return (
+                    nameof(CosmeticDeviceClaim),
+                    pendingClaim.Id,
+                    "cosmetics.device_claim.approved",
+                    $"Approved device claim {pendingClaim.UserCode} and bound device {binding.Id:D}.");
+            },
+            ct);
+
+        return earlyResult
+            ?? new DeviceClaimApproveResult(DeviceClaimApproveStatus.Approved, "Device claim approved.", bound!.Id);
+    }
+
+    public async Task<DeviceClaimDenyResult> DenyDeviceClaimAsync(
+        Guid userAccountId,
+        string? userCode,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(userCode))
+        {
+            return new DeviceClaimDenyResult(DeviceClaimDenyStatus.InvalidRequest, "UserCode is required.");
+        }
+
+        string normalizedCode = userCode.Trim().ToUpperInvariant();
+
+        var (account, isSuspended) = await CosmeticPersistenceHelpers.LoadAccountAsync(db, userAccountId, ct);
+        if (account is null)
+        {
+            return new DeviceClaimDenyResult(DeviceClaimDenyStatus.AccountNotFound, "Account not found.");
+        }
+
+        if (isSuspended)
+        {
+            return new DeviceClaimDenyResult(DeviceClaimDenyStatus.AccountSuspended, "Suspended accounts cannot act on device claims.");
+        }
+
+        var now = time.GetUtcNow();
         var claim = await db.CosmeticDeviceClaims.SingleOrDefaultAsync(x => x.UserCode == normalizedCode, ct);
         if (claim is null)
         {
-            if (tx is not null)
-            {
-                await tx.RollbackAsync(ct);
-            }
-
-            return new DeviceClaimApproveResult(DeviceClaimApproveStatus.NotFound, "Device claim not found.");
+            return new DeviceClaimDenyResult(DeviceClaimDenyStatus.NotFound, "Device claim not found.");
         }
 
         if (claim.DeniedAtUtc is not null)
         {
-            if (tx is not null)
-            {
-                await tx.RollbackAsync(ct);
-            }
-
-            return new DeviceClaimApproveResult(DeviceClaimApproveStatus.Denied, "Device claim was denied.");
+            return new DeviceClaimDenyResult(DeviceClaimDenyStatus.Denied, "Device claim already denied.");
         }
 
         if (claim.ConsumedAtUtc is not null)
         {
-            if (tx is not null)
-            {
-                await tx.RollbackAsync(ct);
-            }
-
-            return new DeviceClaimApproveResult(DeviceClaimApproveStatus.AlreadyConsumed, "Device claim has already been consumed.");
-        }
-
-        if (claim.ExpiresAtUtc <= now)
-        {
-            if (tx is not null)
-            {
-                await tx.RollbackAsync(ct);
-            }
-
-            return new DeviceClaimApproveResult(DeviceClaimApproveStatus.Expired, "Device claim has expired.");
+            return new DeviceClaimDenyResult(DeviceClaimDenyStatus.AlreadyConsumed, "Device claim has already been consumed.");
         }
 
         if (claim.ApprovedAtUtc is not null)
         {
-            if (claim.ApprovedByUserAccountId != userAccountId)
-            {
-                if (tx is not null)
-                {
-                    await tx.RollbackAsync(ct);
-                }
-
-                return new DeviceClaimApproveResult(
-                    DeviceClaimApproveStatus.AlreadyApprovedByAnotherUser,
-                    "Device claim was already approved by another account.");
-            }
-
-            var existingBinding = await db.CosmeticDeviceBindings
-                .AsNoTracking()
-                .SingleOrDefaultAsync(
-                    x => x.UserAccountId == userAccountId &&
-                         x.DevicePublicKeyBase64 == claim.DevicePublicKeyBase64 &&
-                         x.RevokedAtUtc == null,
-                    ct);
-            if (tx is not null)
-            {
-                await tx.RollbackAsync(ct);
-            }
-
-            return new DeviceClaimApproveResult(
-                DeviceClaimApproveStatus.Approved,
-                "Device claim already approved.",
-                existingBinding?.Id);
+            return new DeviceClaimDenyResult(DeviceClaimDenyStatus.AlreadyApproved, "Device claim has already been approved.");
         }
 
-        // Revoke any prior live binding for this device key and flush before inserting the new row
-        // so the partial unique index UX_CosmeticDeviceBindings_DevicePublicKey_Live is satisfied on Postgres.
-        var priorLiveBindings = await db.CosmeticDeviceBindings
-            .Where(x => x.DevicePublicKeyBase64 == claim.DevicePublicKeyBase64 && x.RevokedAtUtc == null)
-            .ToListAsync(ct);
-        if (priorLiveBindings.Count > 0)
+        if (claim.ExpiresAtUtc <= now)
         {
-            foreach (var prior in priorLiveBindings)
-            {
-                prior.RevokedAtUtc = now;
-            }
-
-            await db.SaveChangesAsync(ct);
+            return new DeviceClaimDenyResult(DeviceClaimDenyStatus.Expired, "Device claim has expired.");
         }
 
-        var binding = new CosmeticDeviceBinding
-        {
-            Id = Guid.NewGuid(),
-            UserAccountId = userAccountId,
-            DevicePublicKeyBase64 = claim.DevicePublicKeyBase64,
-            Label = "Game client",
-            CreatedAtUtc = now,
-            LastRefreshedAtUtc = now
-        };
-        db.CosmeticDeviceBindings.Add(binding);
-
-        claim.ApprovedByUserAccountId = userAccountId;
-        claim.ApprovedAtUtc = now;
-
+        claim.DeniedAtUtc = now;
         await audit.RecordAsync(
             userAccountId,
             nameof(CosmeticDeviceClaim),
             claim.Id,
-            "cosmetics.device_claim.approved",
-            $"Approved device claim {claim.UserCode} and bound device {binding.Id:D}.",
+            "cosmetics.device_claim.denied",
+            $"Denied device claim {claim.UserCode}.",
             ct);
 
-        if (tx is not null)
-        {
-            await tx.CommitAsync(ct);
-        }
-
-        return new DeviceClaimApproveResult(
-            DeviceClaimApproveStatus.Approved,
-            "Device claim approved.",
-            binding.Id);
+        return new DeviceClaimDenyResult(DeviceClaimDenyStatus.Denied, "Device claim denied.");
     }
 
     public async Task<CosmeticTokenIssueResult> ExchangeApprovedClaimForTokenAsync(
@@ -420,16 +451,13 @@ public sealed class CosmeticTokenService(
             return new CosmeticTokenIssueResult(CosmeticTokenIssueStatus.AuthorizationPending, "Authorization pending.");
         }
 
-        var account = await db.UserAccounts
-            .AsNoTracking()
-            .Include(x => x.Membership)
-            .SingleOrDefaultAsync(x => x.Id == accountId, ct);
+        var (account, isSuspended) = await CosmeticPersistenceHelpers.LoadAccountAsync(db, accountId, ct);
         if (account is null)
         {
             return new CosmeticTokenIssueResult(CosmeticTokenIssueStatus.AccountNotFound, "Account not found.");
         }
 
-        if (account.Membership?.Status == MembershipStatus.Suspended)
+        if (isSuspended)
         {
             return new CosmeticTokenIssueResult(CosmeticTokenIssueStatus.AccountSuspended, "Account is suspended.");
         }
@@ -541,16 +569,13 @@ public sealed class CosmeticTokenService(
                 "Device public key is not bound to any active account.");
         }
 
-        var account = await db.UserAccounts
-            .AsNoTracking()
-            .Include(x => x.Membership)
-            .SingleOrDefaultAsync(x => x.Id == binding.UserAccountId, ct);
+        var (account, isSuspended) = await CosmeticPersistenceHelpers.LoadAccountAsync(db, binding.UserAccountId, ct);
         if (account is null)
         {
             return new CosmeticTokenIssueResult(CosmeticTokenIssueStatus.AccountNotFound, "Account not found.");
         }
 
-        if (account.Membership?.Status == MembershipStatus.Suspended)
+        if (isSuspended)
         {
             return new CosmeticTokenIssueResult(CosmeticTokenIssueStatus.AccountSuspended, "Account is suspended.");
         }
@@ -579,67 +604,133 @@ public sealed class CosmeticTokenService(
                 "DevicePublicKeyBase64 must be valid base64 encoding 32 raw Ed25519 public key bytes.");
         }
 
-        var account = await db.UserAccounts
-            .AsNoTracking()
-            .Include(x => x.Membership)
-            .SingleOrDefaultAsync(x => x.Id == userAccountId, ct);
+        var (account, isSuspended) = await CosmeticPersistenceHelpers.LoadAccountAsync(db, userAccountId, ct);
         if (account is null)
         {
             return new CosmeticTokenIssueResult(CosmeticTokenIssueStatus.AccountNotFound, "Account not found.");
         }
 
-        if (account.Membership?.Status == MembershipStatus.Suspended)
+        if (isSuspended)
         {
             return new CosmeticTokenIssueResult(CosmeticTokenIssueStatus.AccountSuspended, "Suspended accounts cannot bind devices.");
         }
 
         var now = time.GetUtcNow();
-        await using var tx = await BeginRelationalTransactionAsync(ct);
+        string trimmedLabel = CosmeticPersistenceHelpers.Truncate(
+            string.IsNullOrWhiteSpace(label) ? "Direct device" : label.Trim(),
+            80);
 
-        var priorLiveBindings = await db.CosmeticDeviceBindings
-            .Where(x => x.DevicePublicKeyBase64 == canonicalPubKey && x.RevokedAtUtc == null)
-            .ToListAsync(ct);
-        if (priorLiveBindings.Count > 0)
-        {
-            foreach (var prior in priorLiveBindings)
-            {
-                prior.RevokedAtUtc = now;
-            }
-
-            await db.SaveChangesAsync(ct);
-        }
-
-        string trimmedLabel = string.IsNullOrWhiteSpace(label) ? "Direct device" : label.Trim();
-        if (trimmedLabel.Length > 80)
-        {
-            trimmedLabel = trimmedLabel[..80];
-        }
-
-        var binding = new CosmeticDeviceBinding
-        {
-            Id = Guid.NewGuid(),
-            UserAccountId = userAccountId,
-            DevicePublicKeyBase64 = canonicalPubKey,
-            Label = trimmedLabel,
-            CreatedAtUtc = now,
-            LastRefreshedAtUtc = now
-        };
-        db.CosmeticDeviceBindings.Add(binding);
-
-        await audit.RecordAsync(
+        var binding = await BindDeviceCoreAsync(
             userAccountId,
-            nameof(CosmeticDeviceBinding),
-            binding.Id,
-            "cosmetics.device.bound_direct",
-            $"Bound device {binding.Id:D} ({trimmedLabel}) directly.",
+            trimmedLabel,
+            now,
+            prepareAsync: _ => Task.FromResult<string?>(canonicalPubKey),
+            onBindingStaged: b => (
+                nameof(CosmeticDeviceBinding),
+                b.Id,
+                "cosmetics.device.bound_direct",
+                $"Bound device {b.Id:D} ({trimmedLabel}) directly."),
             ct);
 
-        if (tx is not null)
+        return await MintForAccountAsync(account, pubKey32, binding!.Id, now, ct);
+    }
+
+    /// <summary>
+    /// Sole writer for <see cref="CosmeticDeviceBinding"/> rotations. Revokes any prior live binding for the
+    /// public key and inserts the new row inside a transaction, retrying on Postgres unique-violation races
+    /// against <c>UX_CosmeticDeviceBindings_DevicePublicKey_Live</c>.
+    /// </summary>
+    private async Task<CosmeticDeviceBinding?> BindDeviceCoreAsync(
+        Guid userAccountId,
+        string label,
+        DateTimeOffset now,
+        Func<CancellationToken, Task<string?>> prepareAsync,
+        Func<CosmeticDeviceBinding, (string EntityType, Guid EntityId, string Action, string Detail)> onBindingStaged,
+        CancellationToken ct)
+    {
+        for (int attempt = 0; attempt < MaxDeviceBindAttempts; attempt++)
         {
-            await tx.CommitAsync(ct);
+            await using var tx = await CosmeticPersistenceHelpers.BeginRelationalTransactionAsync(db, ct);
+
+            string? canonicalPubKey = await prepareAsync(ct);
+            if (canonicalPubKey is null)
+            {
+                if (tx is not null)
+                {
+                    await tx.RollbackAsync(ct);
+                }
+
+                return null;
+            }
+
+            var priorLiveBindings = await db.CosmeticDeviceBindings
+                .Where(x => x.DevicePublicKeyBase64 == canonicalPubKey && x.RevokedAtUtc == null)
+                .ToListAsync(ct);
+            if (priorLiveBindings.Count > 0)
+            {
+                foreach (var prior in priorLiveBindings)
+                {
+                    prior.RevokedAtUtc = now;
+                }
+
+                await db.SaveChangesAsync(ct);
+            }
+
+            var binding = new CosmeticDeviceBinding
+            {
+                Id = Guid.NewGuid(),
+                UserAccountId = userAccountId,
+                DevicePublicKeyBase64 = canonicalPubKey,
+                Label = label,
+                CreatedAtUtc = now,
+                LastRefreshedAtUtc = now
+            };
+            db.CosmeticDeviceBindings.Add(binding);
+
+            var (entityType, entityId, action, detail) = onBindingStaged(binding);
+            try
+            {
+                await audit.RecordAsync(userAccountId, entityType, entityId, action, detail, ct);
+                if (tx is not null)
+                {
+                    await tx.CommitAsync(ct);
+                }
+
+                return binding;
+            }
+            catch (DbUpdateException error) when (
+                attempt + 1 < MaxDeviceBindAttempts &&
+                CosmeticPersistenceHelpers.IsUniqueViolation(error, LiveDeviceBindingIndex))
+            {
+                if (tx is not null)
+                {
+                    await tx.RollbackAsync(ct);
+                }
+
+                db.ChangeTracker.Clear();
+            }
         }
 
-        return await MintForAccountAsync(account, pubKey32, binding.Id, now, ct);
+        throw new InvalidOperationException("Failed to bind cosmetic device after retries due to concurrent binding updates.");
+    }
+
+    private async Task PruneExpiredUnapprovedClaimsAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        if (db.Database.IsRelational())
+        {
+            await db.CosmeticDeviceClaims
+                .Where(x => x.ExpiresAtUtc < now && x.ApprovedAtUtc == null)
+                .ExecuteDeleteAsync(ct);
+            return;
+        }
+
+        var expired = await db.CosmeticDeviceClaims
+            .Where(x => x.ExpiresAtUtc < now && x.ApprovedAtUtc == null)
+            .ToListAsync(ct);
+        if (expired.Count > 0)
+        {
+            db.CosmeticDeviceClaims.RemoveRange(expired);
+        }
     }
 
     private async Task<CosmeticTokenIssueResult> MintForAccountAsync(
@@ -807,9 +898,4 @@ public sealed class CosmeticTokenService(
             : !string.IsNullOrWhiteSpace(account.BifrostIdentity)
                 ? account.BifrostIdentity
                 : account.GitHubLogin;
-
-    private Task<IDbContextTransaction?> BeginRelationalTransactionAsync(CancellationToken ct) =>
-        db.Database.IsRelational()
-            ? db.Database.BeginTransactionAsync(ct).ContinueWith<IDbContextTransaction?>(static t => t.Result, ct)
-            : Task.FromResult<IDbContextTransaction?>(null);
 }

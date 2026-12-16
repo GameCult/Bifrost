@@ -2,7 +2,6 @@ using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
 using Bifrost.Web.Features.Shared;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Bifrost.Web.Features.Cosmetics;
 
@@ -113,11 +112,11 @@ public sealed class CultCoinLedgerService(
                 "Provider, external payment id, source currency, and positive amounts are required.");
         }
 
-        string normalizedProvider = Truncate(provider.Trim().ToLowerInvariant(), 32);
-        string normalizedPaymentId = Truncate(externalPaymentId.Trim(), 128);
-        string normalizedCurrency = Truncate(sourceCurrency.Trim().ToUpperInvariant(), 8);
-        string trimmedNote = Truncate(string.IsNullOrWhiteSpace(note) ? $"Credit from {normalizedProvider}" : note.Trim(), 240);
-        string? trimmedCheckoutId = string.IsNullOrWhiteSpace(checkoutSessionId) ? null : Truncate(checkoutSessionId.Trim(), 128);
+        string normalizedProvider = CosmeticPersistenceHelpers.Truncate(provider.Trim().ToLowerInvariant(), 32);
+        string normalizedPaymentId = CosmeticPersistenceHelpers.Truncate(externalPaymentId.Trim(), 128);
+        string normalizedCurrency = CosmeticPersistenceHelpers.Truncate(sourceCurrency.Trim().ToUpperInvariant(), 8);
+        string trimmedNote = CosmeticPersistenceHelpers.Truncate(string.IsNullOrWhiteSpace(note) ? $"Credit from {normalizedProvider}" : note.Trim(), 240);
+        string? trimmedCheckoutId = string.IsNullOrWhiteSpace(checkoutSessionId) ? null : CosmeticPersistenceHelpers.Truncate(checkoutSessionId.Trim(), 128);
 
         var existing = await db.ExternalPaymentReceipts
             .AsNoTracking()
@@ -134,22 +133,19 @@ public sealed class CultCoinLedgerService(
                 existingBalance);
         }
 
-        var account = await db.UserAccounts
-            .AsNoTracking()
-            .Include(x => x.Membership)
-            .SingleOrDefaultAsync(x => x.Id == userAccountId, ct);
+        var (account, isSuspended) = await CosmeticPersistenceHelpers.LoadAccountAsync(db, userAccountId, ct);
         if (account is null)
         {
             return new CultCoinCreditResult(CultCoinCreditStatus.AccountNotFound, "Account not found.");
         }
 
-        if (account.Membership?.Status == MembershipStatus.Suspended)
+        if (isSuspended)
         {
             return new CultCoinCreditResult(CultCoinCreditStatus.AccountSuspended, "Suspended accounts cannot receive CultCoin credits.");
         }
 
         var now = time.GetUtcNow();
-        await using var tx = await BeginRelationalTransactionAsync(ct);
+        await using var tx = await CosmeticPersistenceHelpers.BeginRelationalTransactionAsync(db, ct);
 
         var existingInTx = await db.ExternalPaymentReceipts
             .AsNoTracking()
@@ -243,7 +239,7 @@ public sealed class CultCoinLedgerService(
                 await tx.CommitAsync(ct);
             }
         }
-        catch (DbUpdateException error) when (IsUniqueViolation(error))
+        catch (DbUpdateException error) when (CosmeticPersistenceHelpers.IsUniqueViolation(error))
         {
             if (tx is not null)
             {
@@ -302,22 +298,19 @@ public sealed class CultCoinLedgerService(
 
         definitions.Sort(static (a, b) => a.ShortId.CompareTo(b.ShortId));
 
-        var account = await db.UserAccounts
-            .AsNoTracking()
-            .Include(x => x.Membership)
-            .SingleOrDefaultAsync(x => x.Id == userAccountId, ct);
+        var (account, isSuspended) = await CosmeticPersistenceHelpers.LoadAccountAsync(db, userAccountId, ct);
         if (account is null)
         {
             return new CosmeticPurchaseResult(CosmeticPurchaseStatus.AccountNotFound, "Account not found.");
         }
 
-        if (account.Membership?.Status == MembershipStatus.Suspended)
+        if (isSuspended)
         {
             return new CosmeticPurchaseResult(CosmeticPurchaseStatus.AccountSuspended, "Suspended accounts cannot purchase cosmetics.");
         }
 
         var now = time.GetUtcNow();
-        await using var tx = await BeginRelationalTransactionAsync(ct);
+        await using var tx = await CosmeticPersistenceHelpers.BeginRelationalTransactionAsync(db, ct);
 
         var wallet = await EnsureAndLockWalletAsync(userAccountId, now, ct);
 
@@ -375,7 +368,7 @@ public sealed class CultCoinLedgerService(
                 EntryKind = CultCoinEntryKind.CosmeticPurchase,
                 ReferenceType = "CosmeticPurchase",
                 ReferenceId = transactionId.ToString("D"),
-                Note = Truncate($"Purchased SKU(s): {skuSummary}", 240),
+                Note = CosmeticPersistenceHelpers.Truncate($"Purchased SKU(s): {skuSummary}", 240),
                 OccurredAtUtc = now
             },
             new CultCoinLedgerEntry
@@ -388,7 +381,7 @@ public sealed class CultCoinLedgerService(
                 EntryKind = CultCoinEntryKind.CosmeticPurchase,
                 ReferenceType = "CosmeticPurchase",
                 ReferenceId = transactionId.ToString("D"),
-                Note = Truncate($"Purchased SKU(s): {skuSummary}", 240),
+                Note = CosmeticPersistenceHelpers.Truncate($"Purchased SKU(s): {skuSummary}", 240),
                 OccurredAtUtc = now
             }
         ]);
@@ -443,18 +436,20 @@ public sealed class CultCoinLedgerService(
         string revocationReason,
         CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(provider) || string.IsNullOrWhiteSpace(externalPaymentId))
+        if (string.IsNullOrWhiteSpace(provider) ||
+            string.IsNullOrWhiteSpace(externalPaymentId) ||
+            targetCumulativeRefundedCoins < 0)
         {
             return new CultCoinReversalResult(
                 CultCoinReversalStatus.InvalidRequest,
-                "Provider and external payment id are required.");
+                "Provider, external payment id, and a non-negative cumulative refund target are required.");
         }
 
-        string normalizedProvider = Truncate(provider.Trim().ToLowerInvariant(), 32);
-        string normalizedPaymentId = Truncate(externalPaymentId.Trim(), 128);
-        string normalizedReason = Truncate(string.IsNullOrWhiteSpace(revocationReason) ? "payment_reversal" : revocationReason.Trim(), 64);
+        string normalizedProvider = CosmeticPersistenceHelpers.Truncate(provider.Trim().ToLowerInvariant(), 32);
+        string normalizedPaymentId = CosmeticPersistenceHelpers.Truncate(externalPaymentId.Trim(), 128);
+        string normalizedReason = CosmeticPersistenceHelpers.Truncate(string.IsNullOrWhiteSpace(revocationReason) ? "payment_reversal" : revocationReason.Trim(), 64);
 
-        await using var tx = await BeginRelationalTransactionAsync(ct);
+        await using var tx = await CosmeticPersistenceHelpers.BeginRelationalTransactionAsync(db, ct);
 
         var receipt = await db.ExternalPaymentReceipts.SingleOrDefaultAsync(
             x => x.Provider == normalizedProvider && x.ExternalPaymentId == normalizedPaymentId,
@@ -475,7 +470,7 @@ public sealed class CultCoinLedgerService(
         bool metadataChanged = false;
         if (!string.IsNullOrWhiteSpace(disputeId))
         {
-            string trimmedDisputeId = Truncate(disputeId.Trim(), 128);
+            string trimmedDisputeId = CosmeticPersistenceHelpers.Truncate(disputeId.Trim(), 128);
             if (!string.Equals(receipt.DisputeId, trimmedDisputeId, StringComparison.Ordinal))
             {
                 receipt.DisputeId = trimmedDisputeId;
@@ -485,7 +480,7 @@ public sealed class CultCoinLedgerService(
 
         if (!string.IsNullOrWhiteSpace(disputeStatus))
         {
-            string trimmedDisputeStatus = Truncate(disputeStatus.Trim(), 40);
+            string trimmedDisputeStatus = CosmeticPersistenceHelpers.Truncate(disputeStatus.Trim(), 40);
             if (!string.Equals(receipt.DisputeStatus, trimmedDisputeStatus, StringComparison.Ordinal))
             {
                 receipt.DisputeStatus = trimmedDisputeStatus;
@@ -538,7 +533,7 @@ public sealed class CultCoinLedgerService(
                 EntryKind = CultCoinEntryKind.PaymentRefundDebit,
                 ReferenceType = ReceiptEntityType,
                 ReferenceId = receipt.Id.ToString("D"),
-                Note = Truncate($"Payment reversal ({normalizedReason}) for {normalizedProvider}:{normalizedPaymentId}", 240),
+                Note = CosmeticPersistenceHelpers.Truncate($"Payment reversal ({normalizedReason}) for {normalizedProvider}:{normalizedPaymentId}", 240),
                 OccurredAtUtc = now
             },
             new CultCoinLedgerEntry
@@ -551,7 +546,7 @@ public sealed class CultCoinLedgerService(
                 EntryKind = CultCoinEntryKind.PaymentRefundDebit,
                 ReferenceType = ReceiptEntityType,
                 ReferenceId = receipt.Id.ToString("D"),
-                Note = Truncate($"Payment reversal ({normalizedReason}) for {normalizedProvider}:{normalizedPaymentId}", 240),
+                Note = CosmeticPersistenceHelpers.Truncate($"Payment reversal ({normalizedReason}) for {normalizedProvider}:{normalizedPaymentId}", 240),
                 OccurredAtUtc = now
             }
         ]);
@@ -605,7 +600,7 @@ public sealed class CultCoinLedgerService(
                         EntryKind = CultCoinEntryKind.ClawbackCredit,
                         ReferenceType = "CosmeticUnlock",
                         ReferenceId = unlock.Id.ToString("D"),
-                        Note = Truncate($"Clawback SKU {unlock.SkuShortId} ({normalizedReason})", 240),
+                        Note = CosmeticPersistenceHelpers.Truncate($"Clawback SKU {unlock.SkuShortId} ({normalizedReason})", 240),
                         OccurredAtUtc = now
                     },
                     new CultCoinLedgerEntry
@@ -618,7 +613,7 @@ public sealed class CultCoinLedgerService(
                         EntryKind = CultCoinEntryKind.ClawbackCredit,
                         ReferenceType = "CosmeticUnlock",
                         ReferenceId = unlock.Id.ToString("D"),
-                        Note = Truncate($"Clawback SKU {unlock.SkuShortId} ({normalizedReason})", 240),
+                        Note = CosmeticPersistenceHelpers.Truncate($"Clawback SKU {unlock.SkuShortId} ({normalizedReason})", 240),
                         OccurredAtUtc = now
                     }
                 ]);
@@ -726,11 +721,6 @@ public sealed class CultCoinLedgerService(
         db.CultCoinLedgerEntries.AddRange(entries);
     }
 
-    private Task<IDbContextTransaction?> BeginRelationalTransactionAsync(CancellationToken ct) =>
-        db.Database.IsRelational()
-            ? db.Database.BeginTransactionAsync(ct).ContinueWith<IDbContextTransaction?>(static t => t.Result, ct)
-            : Task.FromResult<IDbContextTransaction?>(null);
-
     private async Task<CultCoinWallet> EnsureAndLockWalletAsync(Guid userAccountId, DateTimeOffset now, CancellationToken ct)
     {
         if (db.Database.IsRelational())
@@ -768,20 +758,4 @@ public sealed class CultCoinLedgerService(
             .Where(x => x.UserAccountId == userAccountId)
             .Select(x => (long?)x.BalanceCoins)
             .SingleOrDefaultAsync(ct) ?? 0L;
-
-    private static bool IsUniqueViolation(Exception error)
-    {
-        for (var e = (Exception?)error; e is not null; e = e.InnerException)
-        {
-            if (e is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.UniqueViolation })
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string Truncate(string value, int maxLength) =>
-        value.Length <= maxLength ? value : value[..maxLength];
 }

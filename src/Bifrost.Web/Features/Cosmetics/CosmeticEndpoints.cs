@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Bifrost.Web.Configuration;
+using Bifrost.Web.Domain;
 using Bifrost.Web.Features.Shared;
 using Microsoft.Extensions.Options;
 
@@ -67,10 +68,16 @@ public static class CosmeticEndpoints
 
         app.MapPost("/api/cosmetics/device-claims", async (
             HttpContext http,
+            CosmeticRateLimit rateLimit,
             CosmeticTokenService tokenService,
             CancellationToken ct) =>
         {
             http.Response.Headers.CacheControl = "no-store";
+            if (rateLimit.Refuse(http) is { } refused)
+            {
+                return refused;
+            }
+
             var (body, readError) = await ReadCappedJsonAsync<CreateDeviceClaimRequest>(http, SmallJsonBodyCapBytes, ct);
             if (readError is not null)
             {
@@ -96,10 +103,16 @@ public static class CosmeticEndpoints
         app.MapPost("/api/cosmetics/device-claims/{claimId:guid}/token", async (
             Guid claimId,
             HttpContext http,
+            CosmeticRateLimit rateLimit,
             CosmeticTokenService tokenService,
             CancellationToken ct) =>
         {
             http.Response.Headers.CacheControl = "no-store";
+            if (rateLimit.Refuse(http) is { } refused)
+            {
+                return refused;
+            }
+
             var (body, readError) = await ReadCappedJsonAsync<ExchangeDeviceClaimTokenRequest>(http, SmallJsonBodyCapBytes, ct);
             if (readError is not null)
             {
@@ -117,10 +130,16 @@ public static class CosmeticEndpoints
 
         app.MapPost("/api/cosmetics/token/challenge", async (
             HttpContext http,
+            CosmeticRateLimit rateLimit,
             CosmeticTokenService tokenService,
             CancellationToken ct) =>
         {
             http.Response.Headers.CacheControl = "no-store";
+            if (rateLimit.Refuse(http) is { } refused)
+            {
+                return refused;
+            }
+
             var (body, readError) = await ReadCappedJsonAsync<IssueRefreshChallengeRequest>(http, SmallJsonBodyCapBytes, ct);
             if (readError is not null)
             {
@@ -142,10 +161,16 @@ public static class CosmeticEndpoints
 
         app.MapPost("/api/cosmetics/token/refresh", async (
             HttpContext http,
+            CosmeticRateLimit rateLimit,
             CosmeticTokenService tokenService,
             CancellationToken ct) =>
         {
             http.Response.Headers.CacheControl = "no-store";
+            if (rateLimit.Refuse(http) is { } refused)
+            {
+                return refused;
+            }
+
             var (body, readError) = await ReadCappedJsonAsync<RefreshTokenRequest>(http, SmallJsonBodyCapBytes, ct);
             if (readError is not null)
             {
@@ -161,6 +186,7 @@ public static class CosmeticEndpoints
             return MapTokenIssueResult(result);
         }).AllowAnonymous();
 
+        // Explicit 401 JSON auth check (instead of RequireAuthorization's cookie 302 redirect) matching ConsentEndpoints.
         app.MapPost("/api/cosmetics/purchase", async (
             HttpContext http,
             ICurrentBifrostActorAccessor actors,
@@ -168,30 +194,14 @@ public static class CosmeticEndpoints
             IOptions<BifrostHostOptions> hostOptions,
             CancellationToken ct) =>
         {
-            http.Response.Headers.CacheControl = "no-store";
-            if (!AllowsAuthenticatedJsonPost(http.Request, hostOptions.Value))
+            var (account, body, error) = await PrepareAuthenticatedJsonPostAsync<PurchaseCosmeticsRequest>(
+                http, actors, hostOptions.Value, PurchaseJsonBodyCapBytes, ct);
+            if (error is not null)
             {
-                return JsonError("Cross-site request refused.", StatusCodes.Status403Forbidden);
+                return error;
             }
 
-            if (!http.Request.HasJsonContentType())
-            {
-                return JsonError("Content-Type must be application/json.", StatusCodes.Status415UnsupportedMediaType);
-            }
-
-            var actor = await actors.GetAsync(ct);
-            if (!actor.IsAuthenticated || actor.UserAccount is null)
-            {
-                return JsonError("Authentication required.", StatusCodes.Status401Unauthorized);
-            }
-
-            var (body, readError) = await ReadCappedJsonAsync<PurchaseCosmeticsRequest>(http, PurchaseJsonBodyCapBytes, ct);
-            if (readError is not null)
-            {
-                return readError;
-            }
-
-            var result = await ledger.PurchaseSkusAsync(actor.UserAccount.Id, body?.SkuShortIds, ct);
+            var result = await ledger.PurchaseSkusAsync(account!.Id, body?.SkuShortIds, ct);
             return result.Status switch
             {
                 CosmeticPurchaseStatus.Purchased => Results.Json(new
@@ -207,7 +217,7 @@ public static class CosmeticEndpoints
                 CosmeticPurchaseStatus.InsufficientBalance => JsonError(result.Message, StatusCodes.Status409Conflict, "insufficient_balance"),
                 _ => JsonError(result.Message, StatusCodes.Status400BadRequest)
             };
-        }).RequireAuthorization();
+        }).AllowAnonymous();
 
         app.MapPost("/api/cosmetics/itch/claim", async (
             HttpContext http,
@@ -216,30 +226,14 @@ public static class CosmeticEndpoints
             IOptions<BifrostHostOptions> hostOptions,
             CancellationToken ct) =>
         {
-            http.Response.Headers.CacheControl = "no-store";
-            if (!AllowsAuthenticatedJsonPost(http.Request, hostOptions.Value))
+            var (account, body, error) = await PrepareAuthenticatedJsonPostAsync<ClaimItchPurchaseRequest>(
+                http, actors, hostOptions.Value, SmallJsonBodyCapBytes, ct);
+            if (error is not null)
             {
-                return JsonError("Cross-site request refused.", StatusCodes.Status403Forbidden);
+                return error;
             }
 
-            if (!http.Request.HasJsonContentType())
-            {
-                return JsonError("Content-Type must be application/json.", StatusCodes.Status415UnsupportedMediaType);
-            }
-
-            var actor = await actors.GetAsync(ct);
-            if (!actor.IsAuthenticated || actor.UserAccount is null)
-            {
-                return JsonError("Authentication required.", StatusCodes.Status401Unauthorized);
-            }
-
-            var (body, readError) = await ReadCappedJsonAsync<ClaimItchPurchaseRequest>(http, SmallJsonBodyCapBytes, ct);
-            if (readError is not null)
-            {
-                return readError;
-            }
-
-            var result = await itchClaims.ClaimDownloadKeyAsync(actor.UserAccount.Id, body?.DownloadKey, ct);
+            var result = await itchClaims.ClaimDownloadKeyAsync(account!.Id, body?.DownloadKey, ct);
             return result.Status switch
             {
                 ItchClaimStatus.Claimed => Results.Json(new
@@ -254,12 +248,43 @@ public static class CosmeticEndpoints
                 ItchClaimStatus.NotConfigured => JsonError(result.Message, StatusCodes.Status503ServiceUnavailable),
                 ItchClaimStatus.AlreadyClaimed => JsonError(result.Message, StatusCodes.Status409Conflict, "already_claimed"),
                 ItchClaimStatus.PurchaseRefunded => JsonError(result.Message, StatusCodes.Status409Conflict, "purchase_refunded"),
+                ItchClaimStatus.UnlinkedDownloadKey => JsonError(result.Message, StatusCodes.Status400BadRequest, "unlinked_download_key"),
                 ItchClaimStatus.AccountSuspended => JsonError(result.Message, StatusCodes.Status403Forbidden),
                 ItchClaimStatus.AccountNotFound => JsonError(result.Message, StatusCodes.Status404NotFound),
                 ItchClaimStatus.UpstreamError => JsonError(result.Message, StatusCodes.Status502BadGateway),
                 _ => JsonError(result.Message, StatusCodes.Status400BadRequest)
             };
-        }).RequireAuthorization();
+        }).AllowAnonymous();
+    }
+
+    private static async Task<(UserAccount? Account, T? Body, IResult? Error)> PrepareAuthenticatedJsonPostAsync<T>(
+        HttpContext http,
+        ICurrentBifrostActorAccessor actors,
+        BifrostHostOptions host,
+        int maxBytes,
+        CancellationToken ct)
+    {
+        http.Response.Headers.CacheControl = "no-store";
+        if (!AllowsAuthenticatedJsonPost(http.Request, host))
+        {
+            return (null, default, JsonError("Cross-site request refused.", StatusCodes.Status403Forbidden));
+        }
+
+        var actor = await actors.GetAsync(ct);
+        if (!actor.IsAuthenticated || actor.UserAccount is null)
+        {
+            return (null, default, JsonError("Authentication required.", StatusCodes.Status401Unauthorized));
+        }
+
+        if (!http.Request.HasJsonContentType())
+        {
+            return (null, default, JsonError("Content-Type must be application/json.", StatusCodes.Status415UnsupportedMediaType));
+        }
+
+        var (body, readError) = await ReadCappedJsonAsync<T>(http, maxBytes, ct);
+        return readError is not null
+            ? (null, default, readError)
+            : (actor.UserAccount, body, null);
     }
 
     private static IResult MapTokenIssueResult(CosmeticTokenIssueResult result) =>

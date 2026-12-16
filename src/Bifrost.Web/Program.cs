@@ -173,6 +173,7 @@ builder.Services.AddHttpClient<StripeCheckoutService>(client =>
     client.BaseAddress = new Uri("https://api.stripe.com/");
 });
 builder.Services.AddSingleton<CosmeticKeyMaterial>();
+builder.Services.AddSingleton<CosmeticRateLimit>();
 builder.Services.AddScoped<CultCoinLedgerService>();
 builder.Services.AddScoped<CosmeticTokenService>();
 builder.Services.AddHttpClient<ItchPurchaseClaimService>(client =>

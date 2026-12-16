@@ -34,10 +34,22 @@ public sealed class CosmeticIssuerOptions
     /// <summary>Conversion rate for USD external receipts (e.g. Itch USD purchases) into EUR-settled CultCoin. Default 0.92.</summary>
     public decimal UsdToEurConversionRate { get; set; } = 0.92m;
 
+    /// <summary>Per-address rate-limit budget shared across anonymous device-claim and PoP refresh endpoints.</summary>
+    public CosmeticRateLimitOptions Limits { get; set; } = new();
+
     public bool IsConfigured =>
         !string.IsNullOrWhiteSpace(ActiveKeyId) ||
         KeyFiles.Count > 0 ||
         InlineSeeds.Count > 0 ||
         !string.IsNullOrWhiteSpace(ChallengeSecretFile) ||
         !string.IsNullOrWhiteSpace(ChallengeSecret);
+}
+
+public sealed class CosmeticRateLimitOptions
+{
+    public int PerAddressPermits { get; set; } = 30;
+
+    public TimeSpan Window { get; set; } = TimeSpan.FromMinutes(1);
+
+    public int MaxTrackedKeys { get; set; } = 10_000;
 }

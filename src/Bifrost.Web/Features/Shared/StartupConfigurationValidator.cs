@@ -334,6 +334,12 @@ public sealed class StartupConfigurationValidator(
             return;
         }
 
+        if (!allowHttp && !string.IsNullOrWhiteSpace(itch.ApiKey))
+        {
+            failures.Add("Itch:ApiKey is allowed only in Development or Testing; use Itch:ApiKeyFile in production.");
+            return;
+        }
+
         try
         {
             _ = itch.ResolveApiKey();
