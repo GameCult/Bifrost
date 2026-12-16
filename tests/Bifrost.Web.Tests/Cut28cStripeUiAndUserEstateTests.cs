@@ -869,7 +869,7 @@ public sealed partial class Cut28cStripeUiAndUserEstateTests
         string bindHtml = await bindResp.Content.ReadAsStringAsync();
         var tokenMatch = MintedTokenRegex().Match(bindHtml);
         Assert.True(tokenMatch.Success, "Expected minted token textarea in /Cosmetics/Devices POST response.");
-        string tokenBase64 = tokenMatch.Groups[1].Value.Trim();
+        string tokenBase64 = WebUtility.HtmlDecode(tokenMatch.Groups[1].Value).Trim();
 
         // Never leak the minted token into any Set-Cookie / TempData cookie
         if (bindResp.Headers.TryGetValues("Set-Cookie", out var setCookies))
@@ -1268,7 +1268,7 @@ public sealed partial class Cut28cStripeUiAndUserEstateTests
 
                 if (!string.IsNullOrWhiteSpace(internalChatTokenPath))
                 {
-                    settings["InternalChat:TokenFile"] = internalChatTokenPath;
+                    settings["Bifrost:InternalChat:TokenPath"] = internalChatTokenPath;
                 }
 
                 configBuilder.AddInMemoryCollection(settings);
