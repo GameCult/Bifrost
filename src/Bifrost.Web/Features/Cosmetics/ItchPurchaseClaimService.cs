@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Bifrost.Web.Configuration;
 using Bifrost.Web.Data;
 using Microsoft.Extensions.Options;
@@ -38,15 +39,20 @@ public sealed record ItchClaimResult(
 /// Verifies an Itch.io download key via the official Itch.io Server-Side API v2:
 /// 1) <c>GET {ApiBaseUrl}/games/{gameId}/download_keys?download_key=...</c> (with <c>Authorization: Bearer {apiKey}</c>)
 /// 2) <c>GET {ApiBaseUrl}/games/{gameId}/purchases?user_id={ownerId}</c> (with <c>Authorization: Bearer {apiKey}</c>)
+/// Requires <c>download_key.owner.id</c> and <c>download_key.purchase_id</c> (rejecting giveaway/promo keys),
+/// rejects multi-game bundle <c>game_id</c> arrays, and parses prices strictly with dot-decimal + valid thousands grouping.
 /// Exact EUR receipts credit 1:1; USD receipts convert via <see cref="CosmeticIssuerOptions.UsdToEurConversionRate"/>.
 /// </summary>
-public sealed class ItchPurchaseClaimService(
+public sealed partial class ItchPurchaseClaimService(
     HttpClient httpClient,
     BifrostDbContext db,
     CultCoinLedgerService ledger,
     IOptions<ItchOptions> itchOptions,
     IOptions<CosmeticIssuerOptions> cosmeticOptions)
 {
+    [GeneratedRegex(@"^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$", RegexOptions.CultureInvariant)]
+    private static partial Regex CanonicalPriceNumberPattern();
+
     public async Task<ItchClaimResult> ClaimDownloadKeyAsync(
         Guid userAccountId,
         string? downloadKey,
@@ -92,19 +98,20 @@ public sealed class ItchPurchaseClaimService(
             ? parsedGameId
             : null;
 
-        // Step 1: Resolve download_key -> owner.id (+ optional purchase_id)
+        // Step 1: Resolve download_key -> owner.id + required positive purchase_id
         string downloadKeyUrl =
             $"{baseUrl}/games/{Uri.EscapeDataString(gameIdText)}/download_keys?download_key={Uri.EscapeDataString(trimmedKey)}";
 
         var (keyDoc, keyFetchError) = await FetchItchJsonAsync(downloadKeyUrl, apiKey, ct);
-        if (keyFetchError is not null)
+        if (keyFetchError is not null || keyDoc is null)
         {
-            return keyFetchError;
+            keyDoc?.Dispose();
+            return keyFetchError ?? new ItchClaimResult(ItchClaimStatus.UpstreamError, "Itch API returned an empty payload.");
         }
 
         long ownerId;
-        string? linkedPurchaseId;
-        using (keyDoc!)
+        string linkedPurchaseId;
+        using (keyDoc)
         {
             var root = keyDoc.RootElement;
             if (ClassifyItchErrors(root) is { } errResult)
@@ -117,37 +124,42 @@ public sealed class ItchPurchaseClaimService(
                 return new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "Itch download key not found.");
             }
 
-            if (expectedGameId is { } configuredGameId &&
-                TryReadInt64(keyObj, "game_id", out long keyGameId) &&
-                keyGameId != configuredGameId)
+            if (!MatchesSingleGameIdIfPresent(keyObj, expectedGameId))
             {
-                return new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "Itch download key belongs to a different game.");
+                return new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "Itch download key belongs to a different or bundled game.");
             }
 
             if (!keyObj.TryGetProperty("owner", out var ownerObj) ||
                 ownerObj.ValueKind != JsonValueKind.Object ||
-                !TryReadInt64(ownerObj, "id", out ownerId) ||
-                ownerId <= 0)
+                !TryReadPositiveInt64(ownerObj, "id", out ownerId))
             {
                 return new ItchClaimResult(
                     ItchClaimStatus.UnlinkedDownloadKey,
                     "This Itch download key is not linked to an Itch user account.");
             }
 
-            linkedPurchaseId = ReadIdentifier(keyObj, "purchase_id");
+            if (!TryReadPositiveInt64(keyObj, "purchase_id", out long parsedPurchaseId))
+            {
+                return new ItchClaimResult(
+                    ItchClaimStatus.UnlinkedDownloadKey,
+                    "This Itch download key is not linked to a paid Itch purchase.");
+            }
+
+            linkedPurchaseId = parsedPurchaseId.ToString(CultureInfo.InvariantCulture);
         }
 
-        // Step 2: Fetch purchases for owner.id on this game
+        // Step 2: Fetch purchases for owner.id on this game and locate the exact linkedPurchaseId
         string purchasesUrl =
             $"{baseUrl}/games/{Uri.EscapeDataString(gameIdText)}/purchases?user_id={ownerId.ToString(CultureInfo.InvariantCulture)}";
 
         var (purchasesDoc, purchasesFetchError) = await FetchItchJsonAsync(purchasesUrl, apiKey, ct);
-        if (purchasesFetchError is not null)
+        if (purchasesFetchError is not null || purchasesDoc is null)
         {
-            return purchasesFetchError;
+            purchasesDoc?.Dispose();
+            return purchasesFetchError ?? new ItchClaimResult(ItchClaimStatus.UpstreamError, "Itch API returned an empty payload.");
         }
 
-        using (purchasesDoc!)
+        using (purchasesDoc)
         {
             var root = purchasesDoc.RootElement;
             if (ClassifyItchErrors(root) is { } errResult)
@@ -162,18 +174,13 @@ public sealed class ItchPurchaseClaimService(
                 return new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "No Itch purchase found for this download key.");
             }
 
-            var (selectedPurchase, selectionError) = SelectPurchase(purchasesArr, linkedPurchaseId, expectedGameId);
+            var (selectedPurchase, selectionError) = SelectLinkedPurchase(purchasesArr, linkedPurchaseId, expectedGameId);
             if (selectionError is not null)
             {
                 return selectionError;
             }
 
             var purchaseObj = selectedPurchase!.Value;
-            string? purchaseId = ReadIdentifier(purchaseObj, "id");
-            if (string.IsNullOrWhiteSpace(purchaseId))
-            {
-                return new ItchClaimResult(ItchClaimStatus.UpstreamError, "Itch purchase record is missing an id.");
-            }
 
             if (!TryExtractPriceAndCurrency(purchaseObj, out long sourceAmountMinor, out string currency))
             {
@@ -209,22 +216,22 @@ public sealed class ItchPurchaseClaimService(
 
             var credit = await ledger.CreditFromReceiptAsync(
                 provider: "itch",
-                externalPaymentId: purchaseId,
+                externalPaymentId: linkedPurchaseId,
                 userAccountId: userAccountId,
                 sourceCurrency: currency,
                 sourceAmountMinor: sourceAmountMinor,
                 grossCoins: grossCoins,
                 checkoutSessionId: null,
-                note: $"Itch download-key claim (purchase {purchaseId})",
+                note: $"Itch download-key claim (purchase {linkedPurchaseId})",
                 ct: ct);
 
             return credit.Status switch
             {
                 CultCoinCreditStatus.Credited => new ItchClaimResult(
                     ItchClaimStatus.Claimed,
-                    $"Claimed {grossCoins} CultCoin from Itch purchase {purchaseId}.",
+                    $"Claimed {grossCoins} CultCoin from Itch purchase {linkedPurchaseId}.",
                     credit.Receipt!.Id,
-                    purchaseId,
+                    linkedPurchaseId,
                     grossCoins,
                     credit.BalanceCoins,
                     currency,
@@ -233,7 +240,7 @@ public sealed class ItchPurchaseClaimService(
                     ItchClaimStatus.AlreadyClaimed,
                     "This Itch purchase has already been claimed.",
                     credit.Receipt?.Id,
-                    purchaseId),
+                    linkedPurchaseId),
                 CultCoinCreditStatus.AccountSuspended => new ItchClaimResult(
                     ItchClaimStatus.AccountSuspended,
                     credit.Message),
@@ -279,7 +286,6 @@ public sealed class ItchPurchaseClaimService(
 
         if (statusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound)
         {
-            // Distinguish server auth error payloads returned with 400 from invalid download key errors.
             if (TryParseJson(responseBody) is { } errDoc)
             {
                 using (errDoc)
@@ -346,53 +352,11 @@ public sealed class ItchPurchaseClaimService(
         return new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "Itch rejected the download key.");
     }
 
-    private static (JsonElement? Purchase, ItchClaimResult? Error) SelectPurchase(
+    private static (JsonElement? Purchase, ItchClaimResult? Error) SelectLinkedPurchase(
         JsonElement purchasesArr,
-        string? linkedPurchaseId,
+        string linkedPurchaseId,
         long? expectedGameId)
     {
-        if (!string.IsNullOrWhiteSpace(linkedPurchaseId))
-        {
-            foreach (var item in purchasesArr.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
-
-                if (!string.Equals(ReadIdentifier(item, "id"), linkedPurchaseId, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (expectedGameId is { } configuredGameId &&
-                    TryReadInt64(item, "game_id", out long purchaseGameId) &&
-                    purchaseGameId != configuredGameId)
-                {
-                    return (null, new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "Linked Itch purchase belongs to a different game."));
-                }
-
-                if (IsRefunded(item))
-                {
-                    return (null, new ItchClaimResult(ItchClaimStatus.PurchaseRefunded, "Refunded Itch purchases cannot be claimed."));
-                }
-
-                if (!IsCompletedStatus(item))
-                {
-                    return (null, new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "Linked Itch purchase is not complete."));
-                }
-
-                return (item, null);
-            }
-
-            return (null, new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "Linked Itch purchase was not found."));
-        }
-
-        JsonElement? bestCompleted = null;
-        long bestId = long.MinValue;
-        bool sawAnyForGame = false;
-        bool sawRefundedForGame = false;
-
         foreach (var item in purchasesArr.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object)
@@ -400,44 +364,51 @@ public sealed class ItchPurchaseClaimService(
                 continue;
             }
 
-            if (expectedGameId is { } configuredGameId &&
-                TryReadInt64(item, "game_id", out long purchaseGameId) &&
-                purchaseGameId != configuredGameId)
+            if (!string.Equals(ReadIdentifier(item, "id"), linkedPurchaseId, StringComparison.Ordinal))
             {
                 continue;
             }
 
-            sawAnyForGame = true;
+            if (!MatchesSingleGameIdIfPresent(item, expectedGameId))
+            {
+                return (null, new ItchClaimResult(
+                    ItchClaimStatus.InvalidDownloadKey,
+                    "Linked Itch purchase is a multi-game bundle or belongs to a different game."));
+            }
+
             if (IsRefunded(item))
             {
-                sawRefundedForGame = true;
-                continue;
+                return (null, new ItchClaimResult(ItchClaimStatus.PurchaseRefunded, "Refunded Itch purchases cannot be claimed."));
             }
 
             if (!IsCompletedStatus(item))
             {
-                continue;
+                return (null, new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "Linked Itch purchase is not complete."));
             }
 
-            long numericId = TryReadInt64(item, "id", out long parsed) ? parsed : 0;
-            if (bestCompleted is null || numericId > bestId)
-            {
-                bestCompleted = item;
-                bestId = numericId;
-            }
+            return (item, null);
         }
 
-        if (bestCompleted is not null)
+        return (null, new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "Linked Itch purchase was not found."));
+    }
+
+    /// <summary>
+    /// When <c>game_id</c> is present on an Itch object, requires it to be a single scalar positive integer
+    /// (rejecting multi-game bundle arrays such as <c>[424242, 999999]</c>) matching <paramref name="expectedGameId"/>.
+    /// </summary>
+    private static bool MatchesSingleGameIdIfPresent(JsonElement obj, long? expectedGameId)
+    {
+        if (!obj.TryGetProperty("game_id", out var gameIdProp) || gameIdProp.ValueKind == JsonValueKind.Null)
         {
-            return (bestCompleted, null);
+            return true;
         }
 
-        if (sawAnyForGame && sawRefundedForGame)
+        if (!TryReadPositiveInt64Value(gameIdProp, out long actualGameId))
         {
-            return (null, new ItchClaimResult(ItchClaimStatus.PurchaseRefunded, "Refunded Itch purchases cannot be claimed."));
+            return false;
         }
 
-        return (null, new ItchClaimResult(ItchClaimStatus.InvalidDownloadKey, "No completed Itch purchase found for this game."));
+        return expectedGameId is null || actualGameId == expectedGameId.Value;
     }
 
     private static bool IsRefunded(JsonElement obj)
@@ -527,22 +498,26 @@ public sealed class ItchPurchaseClaimService(
         };
     }
 
-    private static bool TryReadInt64(JsonElement obj, string propertyName, out long value)
+    private static bool TryReadPositiveInt64(JsonElement obj, string propertyName, out long value)
     {
         value = 0;
-        if (!obj.TryGetProperty(propertyName, out var prop))
-        {
-            return false;
-        }
+        return obj.TryGetProperty(propertyName, out var prop) && TryReadPositiveInt64Value(prop, out value);
+    }
 
-        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt64(out value))
+    private static bool TryReadPositiveInt64Value(JsonElement prop, out long value)
+    {
+        value = 0;
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt64(out long num) && num > 0)
         {
+            value = num;
             return true;
         }
 
         if (prop.ValueKind == JsonValueKind.String &&
-            long.TryParse(prop.GetString()?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+            long.TryParse(prop.GetString()?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out long parsed) &&
+            parsed > 0)
         {
+            value = parsed;
             return true;
         }
 
@@ -568,7 +543,7 @@ public sealed class ItchPurchaseClaimService(
             return false;
         }
 
-        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDecimal(out decimal numericMajor))
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDecimal(out decimal numericMajor) && numericMajor > 0m)
         {
             minorUnits = (long)Math.Round(numericMajor * 100m, MidpointRounding.AwayFromZero);
             return true;
@@ -603,7 +578,14 @@ public sealed class ItchPurchaseClaimService(
                 raw = raw[3..].Trim();
             }
 
-            const NumberStyles style = NumberStyles.AllowDecimalPoint | NumberStyles.AllowThousands | NumberStyles.AllowLeadingSign;
+            // Strictly validate dot-decimal and exact 3-digit thousands grouping before AllowThousands parsing,
+            // so comma-decimal strings like "€10,50" or "$1,23" can never be misparsed as 100x overcredits.
+            if (!CanonicalPriceNumberPattern().IsMatch(raw))
+            {
+                return false;
+            }
+
+            const NumberStyles style = NumberStyles.AllowDecimalPoint | NumberStyles.AllowThousands;
             if (decimal.TryParse(raw, style, CultureInfo.InvariantCulture, out decimal parsedMajor))
             {
                 minorUnits = (long)Math.Round(parsedMajor * 100m, MidpointRounding.AwayFromZero);

@@ -826,16 +826,20 @@ public sealed class CultCoinAndCosmeticsTests
     // -------------------------------------------------------------------------
 
     [Fact]
-    public async Task Itch_v2_download_key_claim_handles_eur_usd_thousands_unlinked_auth_errors_duplicates_and_refunded()
+    public async Task Itch_v2_download_key_claim_handles_eur_usd_thousands_comma_decimal_bundle_promo_unlinked_auth_errors_duplicates_and_refunded()
     {
         var downloadKeyPayloads = new Dictionary<string, (HttpStatusCode Status, string Body)>(StringComparer.Ordinal)
         {
             ["key-eur-10"] = (HttpStatusCode.OK, """{"download_key":{"id":9001,"key":"key-eur-10","game_id":424242,"purchase_id":11501,"owner":{"id":46501,"username":"alice"}}}"""),
-            ["key-usd-10"] = (HttpStatusCode.OK, """{"download_key":{"id":9002,"key":"key-usd-10","game_id":424242,"owner":{"id":46502,"username":"bob"}}}"""),
+            ["key-usd-10"] = (HttpStatusCode.OK, """{"download_key":{"id":9002,"key":"key-usd-10","game_id":424242,"purchase_id":11502,"owner":{"id":46502,"username":"bob"}}}"""),
             ["key-usd-big"] = (HttpStatusCode.OK, """{"download_key":{"id":9006,"key":"key-usd-big","game_id":424242,"purchase_id":11506,"owner":{"id":46506,"username":"whale"}}}"""),
             ["key-refunded"] = (HttpStatusCode.OK, """{"download_key":{"id":9003,"key":"key-refunded","game_id":424242,"purchase_id":11503,"owner":{"id":46503,"username":"charlie"}}}"""),
             ["key-zero"] = (HttpStatusCode.OK, """{"download_key":{"id":9004,"key":"key-zero","game_id":424242,"purchase_id":11504,"owner":{"id":46504,"username":"dave"}}}"""),
             ["key-unlinked"] = (HttpStatusCode.OK, """{"download_key":{"id":9005,"key":"key-unlinked","game_id":424242}}"""),
+            ["key-promo-no-purchase-id"] = (HttpStatusCode.OK, """{"download_key":{"id":9007,"key":"key-promo-no-purchase-id","game_id":424242,"owner":{"id":46501,"username":"alice"}}}"""),
+            ["key-comma-eur"] = (HttpStatusCode.OK, """{"download_key":{"id":9008,"key":"key-comma-eur","game_id":424242,"purchase_id":11508,"owner":{"id":46508,"username":"eu-comma"}}}"""),
+            ["key-comma-usd"] = (HttpStatusCode.OK, """{"download_key":{"id":9009,"key":"key-comma-usd","game_id":424242,"purchase_id":11509,"owner":{"id":46509,"username":"us-comma"}}}"""),
+            ["key-bundle"] = (HttpStatusCode.OK, """{"download_key":{"id":9010,"key":"key-bundle","game_id":424242,"purchase_id":11510,"owner":{"id":46510,"username":"bundler"}}}"""),
             ["key-auth-err"] = (HttpStatusCode.OK, """{"errors":["invalid key"]}"""),
             ["key-http-401"] = (HttpStatusCode.Unauthorized, """{"errors":["invalid api key"]}""")
         };
@@ -846,7 +850,10 @@ public sealed class CultCoinAndCosmeticsTests
             ["46502"] = (HttpStatusCode.OK, """{"purchases":[{"id":11502,"created_at":"2026-12-16 12:00:00","currency":"USD","price":"$10.00","status":"complete","game_id":424242}]}"""),
             ["46506"] = (HttpStatusCode.OK, """{"purchases":[{"id":11506,"created_at":"2026-12-16 12:00:00","currency":"USD","price":"$1,234.50","status":"complete","game_id":424242}]}"""),
             ["46503"] = (HttpStatusCode.OK, """{"purchases":[{"id":11503,"created_at":"2026-12-16 12:00:00","currency":"EUR","price":"€10.00","status":"refunded","game_id":424242}]}"""),
-            ["46504"] = (HttpStatusCode.OK, """{"purchases":[{"id":11504,"created_at":"2026-12-16 12:00:00","currency":"EUR","price":"€0.00","status":"complete","game_id":424242}]}""")
+            ["46504"] = (HttpStatusCode.OK, """{"purchases":[{"id":11504,"created_at":"2026-12-16 12:00:00","currency":"EUR","price":"€0.00","status":"complete","game_id":424242}]}"""),
+            ["46508"] = (HttpStatusCode.OK, """{"purchases":[{"id":11508,"created_at":"2026-12-16 12:00:00","currency":"EUR","price":"€10,50","status":"complete","game_id":424242}]}"""),
+            ["46509"] = (HttpStatusCode.OK, """{"purchases":[{"id":11509,"created_at":"2026-12-16 12:00:00","currency":"USD","price":"$1,23","status":"complete","game_id":424242}]}"""),
+            ["46510"] = (HttpStatusCode.OK, """{"purchases":[{"id":11510,"created_at":"2026-12-16 12:00:00","currency":"USD","price":"$25.00","status":"complete","game_id":[424242,999999]}]}""")
         };
 
         var (issuerSeed, _) = CosmeticTokenTestCodec.GenerateKeyPair();
@@ -857,12 +864,14 @@ public sealed class CultCoinAndCosmeticsTests
             usdToEurRate: 0.92m);
         using var client = factory.CreateClient();
 
+        Guid bobId;
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<BifrostDbContext>();
             SeedUser(db, "itch-alice", MembershipStatus.Active, gitHubId: 88801, gitHubLogin: "itch-alice");
-            SeedUser(db, "itch-bob", MembershipStatus.Active, gitHubId: 88802, gitHubLogin: "itch-bob");
+            var bob = SeedUser(db, "itch-bob", MembershipStatus.Active, gitHubId: 88802, gitHubLogin: "itch-bob");
             await db.SaveChangesAsync();
+            bobId = bob.Id;
         }
 
         // 1. EUR exact 1:1 ("€10.00" -> 1000 CC) via purchase_id lookup.
@@ -891,7 +900,42 @@ public sealed class CultCoinAndCosmeticsTests
             Assert.Equal(HttpStatusCode.Conflict, resp.StatusCode);
         }
 
-        // 4. USD -> EUR conversion ("$10.00" * 0.92 = 920 CC) without explicit purchase_id on download_key.
+        // 4. Giveaway/promo key omitting purchase_id (even when owner has paid purchases) -> 400 unlinked_download_key, 0 CC!
+        using (var req = MakeItchClaimRequest("key-promo-no-purchase-id", "88802", "itch-bob"))
+        {
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+            Assert.Contains("unlinked_download_key", await resp.Content.ReadAsStringAsync());
+        }
+
+        // 5. Comma-decimal prices ("€10,50" and "$1,23") MUST be rejected (400, 0 CC — never 100x overcredit!).
+        using (var req = MakeItchClaimRequest("key-comma-eur", "88802", "itch-bob"))
+        {
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+        }
+
+        using (var req = MakeItchClaimRequest("key-comma-usd", "88802", "itch-bob"))
+        {
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+        }
+
+        // 6. Multi-game bundle purchase ("game_id": [424242, 999999]) MUST be rejected (400, 0 CC!).
+        using (var req = MakeItchClaimRequest("key-bundle", "88802", "itch-bob"))
+        {
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+        }
+
+        // Verify Bob's wallet is still strictly 0 CC after all rejected claims!
+        using (var scope = factory.Services.CreateScope())
+        {
+            var ledger = scope.ServiceProvider.GetRequiredService<CultCoinLedgerService>();
+            Assert.Equal(0L, (await ledger.GetWalletAndUnlocksAsync(bobId, CancellationToken.None)).BalanceCoins);
+        }
+
+        // 7. USD -> EUR conversion ("$10.00" * 0.92 = 920 CC) with linked purchase_id.
         using (var req = MakeItchClaimRequest("key-usd-10", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
@@ -903,7 +947,7 @@ public sealed class CultCoinAndCosmeticsTests
             Assert.Equal("USD", doc.RootElement.GetProperty("sourceCurrency").GetString());
         }
 
-        // 5. Formatted thousands separator ("$1,234.50" -> 123450 * 0.92 = 113574 CC).
+        // 8. Valid thousands separator ("$1,234.50" -> 123450 * 0.92 = 113574 CC).
         using (var req = MakeItchClaimRequest("key-usd-big", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
@@ -912,7 +956,7 @@ public sealed class CultCoinAndCosmeticsTests
             Assert.Equal(113574, doc.RootElement.GetProperty("creditedCultCoin").GetInt64());
         }
 
-        // 6. Unlinked download key (missing owner.id) -> 400 Bad Request (unlinked_download_key).
+        // 9. Unlinked download key (missing owner.id) -> 400 Bad Request (unlinked_download_key).
         using (var req = MakeItchClaimRequest("key-unlinked", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
@@ -920,7 +964,7 @@ public sealed class CultCoinAndCosmeticsTests
             Assert.Contains("unlinked_download_key", await resp.Content.ReadAsStringAsync());
         }
 
-        // 7. Upstream server auth errors ({"errors":["invalid key"]} & HTTP 401) -> 502 Bad Gateway.
+        // 10. Upstream server auth errors ({"errors":["invalid key"]} & HTTP 401) -> 502 Bad Gateway.
         using (var req = MakeItchClaimRequest("key-auth-err", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
@@ -933,14 +977,14 @@ public sealed class CultCoinAndCosmeticsTests
             Assert.Equal(HttpStatusCode.BadGateway, resp.StatusCode);
         }
 
-        // 8. Refunded purchase -> 409 Conflict.
+        // 11. Refunded purchase -> 409 Conflict.
         using (var req = MakeItchClaimRequest("key-refunded", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
             Assert.Equal(HttpStatusCode.Conflict, resp.StatusCode);
         }
 
-        // 9. Zero price -> 400 Bad Request.
+        // 12. Zero price -> 400 Bad Request.
         using (var req = MakeItchClaimRequest("key-zero", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
