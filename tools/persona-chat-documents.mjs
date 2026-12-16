@@ -27,6 +27,10 @@ export const kinds = Object.freeze({
   openDirectReceipt: "gamecult.persona.chat_open_direct_receipt.v1",
   fetchRequest: "gamecult.persona.chat_fetch_request.v1", // served only when the mouth's CHAT_FETCH flag is on, else an unknown kind
   fetchReceipt: "gamecult.persona.chat_fetch_receipt.v1",
+  redactRequest: "gamecult.persona.chat_redact_request.v1",
+  redactReceipt: "gamecult.persona.chat_redact_receipt.v1",
+  kickRequest: "gamecult.persona.chat_kick_request.v1",
+  kickReceipt: "gamecult.persona.chat_kick_receipt.v1",
 });
 
 export const refusals = Object.freeze(["Brake", "PersonaMismatch", "UnknownRoom", "EmptyText", "SendFailed", "UnknownPersona"]);
@@ -49,6 +53,10 @@ export const fetchOutcomes = Object.freeze(["Stored", "StoredUnverified", "Brake
 export const fileReceivedType = "org.gamecult.file_received"; // the Matrix event the mouth posts as the Mind after it stored her file
 export const fetchReceiptModes = Object.freeze(["Posted", "Existing"]);
 const maxFetchIdBytes = 255;
+
+export const maxReasonBytes = 500;
+export const redactOutcomes = Object.freeze(["Redacted", "AlreadyRedacted", "Brake", "PersonaMismatch", "UnknownPersona", "EmptyReason", "RoomNotAllowed", "ProtectedUser", "ProtectedEvent", "EventNotFound", "DailyLimit", "Forbidden", "RedactFailed"]);
+export const kickOutcomes = Object.freeze(["Kicked", "Brake", "PersonaMismatch", "UnknownPersona", "EmptyReason", "RoomNotAllowed", "ProtectedUser", "NotInRoom", "DailyLimit", "Forbidden", "KickFailed"]);
 
 const maxTextBytes = 4000;
 export const maxNewer = 50;
@@ -256,6 +264,75 @@ export function parseFetchReceipt(t) {
   const [requestId, outcome, roomId, image, receipt] = tuple(t, 5, "chat_fetch_receipt");
   checkFetchReceipt(outcome, roomId, image, receipt);
   return { requestId: text(requestId, "request_id"), outcome, roomId: roomId === null ? null : text(roomId, "room_id"), image: image === null ? null : parseImage(image), receipt };
+}
+
+function modReason(v) {
+  if (typeof v !== "string") throw new Error("reason must be a non-empty string");
+  const trimmed = v.trim();
+  if (trimmed === "") throw new Error("reason must be a non-empty string");
+  if (Buffer.byteLength(trimmed, "utf8") > maxReasonBytes) throw new Error(`reason is over ${maxReasonBytes} bytes`);
+  return trimmed;
+}
+
+export function redactRequestTuple({ requestId, persona, room, eventId, reason }) {
+  return [text(requestId, "request_id"), text(persona, "persona"), fetchId(room, "room"), fetchId(eventId, "event_id"), modReason(reason)];
+}
+export function parseRedactRequest(t) {
+  const [requestId, persona, room, eventId, reason] = tuple(t, 5, "chat_redact_request");
+  return { requestId: text(requestId, "request_id"), persona: text(persona, "persona"), room: fetchId(room, "room"), eventId: fetchId(eventId, "event_id"), reason: modReason(reason) };
+}
+
+function checkRedactReceipt(outcome, roomId, eventId, auditEventId) {
+  if (!redactOutcomes.includes(outcome)) throw new Error(`unknown redact outcome ${String(outcome)}`);
+  const redacted = outcome === "Redacted";
+  if (redacted !== (roomId !== null && eventId !== null) || (!redacted && (roomId !== null || eventId !== null || auditEventId !== null))) {
+    throw new Error("room_id and event_id are present exactly for Redacted, and audit_event_id only for Redacted");
+  }
+}
+export function redactReceiptTuple({ requestId, outcome, roomId = null, eventId = null, auditEventId = null }) {
+  checkRedactReceipt(outcome, roomId, eventId, auditEventId);
+  return [text(requestId, "request_id"), outcome, roomId === null ? null : text(roomId, "room_id"), eventId === null ? null : text(eventId, "event_id"), auditEventId === null ? null : text(auditEventId, "audit_event_id")];
+}
+export function parseRedactReceipt(t) {
+  const [requestId, outcome, roomId, eventId, auditEventId] = tuple(t, 5, "chat_redact_receipt");
+  checkRedactReceipt(outcome, roomId, eventId, auditEventId);
+  return {
+    requestId: text(requestId, "request_id"),
+    outcome,
+    roomId: roomId === null ? null : text(roomId, "room_id"),
+    eventId: eventId === null ? null : text(eventId, "event_id"),
+    auditEventId: auditEventId === null ? null : text(auditEventId, "audit_event_id"),
+  };
+}
+
+export function kickRequestTuple({ requestId, persona, room, userId, reason }) {
+  return [text(requestId, "request_id"), text(persona, "persona"), fetchId(room, "room"), matrixId("@", userId, "user_id"), modReason(reason)];
+}
+export function parseKickRequest(t) {
+  const [requestId, persona, room, userId, reason] = tuple(t, 5, "chat_kick_request");
+  return { requestId: text(requestId, "request_id"), persona: text(persona, "persona"), room: fetchId(room, "room"), userId: matrixId("@", userId, "user_id"), reason: modReason(reason) };
+}
+
+function checkKickReceipt(outcome, roomId, auditEventId) {
+  if (!kickOutcomes.includes(outcome)) throw new Error(`unknown kick outcome ${String(outcome)}`);
+  const kicked = outcome === "Kicked";
+  if (kicked !== (roomId !== null) || (!kicked && (roomId !== null || auditEventId !== null))) {
+    throw new Error("room_id is present exactly for Kicked, and audit_event_id only for Kicked");
+  }
+}
+export function kickReceiptTuple({ requestId, outcome, roomId = null, auditEventId = null }) {
+  checkKickReceipt(outcome, roomId, auditEventId);
+  return [text(requestId, "request_id"), outcome, roomId === null ? null : text(roomId, "room_id"), auditEventId === null ? null : text(auditEventId, "audit_event_id")];
+}
+export function parseKickReceipt(t) {
+  const [requestId, outcome, roomId, auditEventId] = tuple(t, 4, "chat_kick_receipt");
+  checkKickReceipt(outcome, roomId, auditEventId);
+  return {
+    requestId: text(requestId, "request_id"),
+    outcome,
+    roomId: roomId === null ? null : text(roomId, "room_id"),
+    auditEventId: auditEventId === null ? null : text(auditEventId, "audit_event_id"),
+  };
 }
 
 export function deliveryTuple(d) {

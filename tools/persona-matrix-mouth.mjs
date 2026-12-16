@@ -150,22 +150,49 @@ const MEDIA_KIND = { "m.image": "image", "m.file": "file", "m.audio": "audio", "
 const MXC = /^mxc:\/\/[A-Za-z0-9.:_-]+\/[A-Za-z0-9_-]+$/;
 const MIME = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
 const FILENAME_BYTES = 255;
+function extractHiddenLinks(content) {
+  if (typeof content?.formatted_body !== "string") return [];
+  const stripped = content.formatted_body.replace(/<mx-reply>[\s\S]*?<\/mx-reply>/gi, "");
+  const body = typeof content.body === "string" ? content.body : "";
+  const seen = new Set();
+  for (const [, , rawHref] of stripped.matchAll(/<a\s[^>]*?href\s*=\s*(["'])(.*?)\1/gi)) {
+    const href = rawHref.trim();
+    if (!/^https?:\/\//i.test(href)) continue;
+    let host;
+    try { host = new URL(href).hostname.toLowerCase(); } catch { continue; }
+    if (host === "matrix.to") continue;
+    if (body.includes(href) || seen.has(href)) continue;
+    seen.add(href);
+  }
+  return [...seen];
+}
 export function bodyText(content, maxBytes, refused = null) {
   const kind = MEDIA_KIND[content?.msgtype];
-  if (!kind) return docs.clip(content.body, maxBytes);
-  const encrypted = typeof content.file?.url === "string" && typeof content.url !== "string";
-  const url = typeof content.url === "string" ? content.url : content.file?.url;
-  const named = typeof content.filename === "string" && content.filename !== "";
-  const filename = named ? content.filename : content.body;
-  const parts = [kind, `filename=${JSON.stringify(docs.clip(filename, FILENAME_BYTES))}`];
-  if (typeof content.info?.mimetype === "string" && MIME.test(content.info.mimetype)) parts.push(`mime=${content.info.mimetype}`);
-  if (Number.isSafeInteger(content.info?.size) && content.info.size >= 0) parts.push(`size=${content.info.size}`);
-  if (typeof url === "string" && MXC.test(url)) parts.push(`url=${url}`);
-  if (encrypted) parts.push("encrypted");
-  if (refused !== null) parts.push(`refused=${refused}`);
-  const line = docs.clip(`[${parts.join(" ")}]`, maxBytes);
-  const caption = named && content.body !== filename ? content.body : "";
-  return caption === "" ? line : docs.clip(`${line}\n${caption}`, maxBytes);
+  let base;
+  if (!kind) {
+    base = content.body;
+  } else {
+    const encrypted = typeof content.file?.url === "string" && typeof content.url !== "string";
+    const url = typeof content.url === "string" ? content.url : content.file?.url;
+    const named = typeof content.filename === "string" && content.filename !== "";
+    const filename = named ? content.filename : content.body;
+    const parts = [kind, `filename=${JSON.stringify(docs.clip(filename, FILENAME_BYTES))}`];
+    if (typeof content.info?.mimetype === "string" && MIME.test(content.info.mimetype)) parts.push(`mime=${content.info.mimetype}`);
+    if (Number.isSafeInteger(content.info?.size) && content.info.size >= 0) parts.push(`size=${content.info.size}`);
+    if (typeof url === "string" && MXC.test(url)) parts.push(`url=${url}`);
+    if (encrypted) parts.push("encrypted");
+    if (refused !== null) parts.push(`refused=${refused}`);
+    const line = docs.clip(`[${parts.join(" ")}]`, maxBytes);
+    const caption = named && content.body !== filename ? content.body : "";
+    base = caption === "" ? line : `${line}\n${caption}`;
+  }
+  const links = extractHiddenLinks(content);
+  if (links.length === 0) return docs.clip(base, maxBytes);
+  const suffix = ` [links: ${links.join(", ")}]`;
+  if (Buffer.byteLength(base + suffix, "utf8") <= maxBytes) return base + suffix;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  if (suffixBytes < maxBytes) return docs.clip(base, maxBytes - suffixBytes) + suffix;
+  return docs.clip(`${base}${suffix}`, maxBytes);
 }
 
 // The one gate every mouth shares: run(roomId, fn) runs fn after every earlier fn on that room, and a
@@ -192,12 +219,25 @@ export function createMouth({
   images = null, // this Persona's image store (createImageStore), or null: images stay the typed text line
   isServed = async () => false, // (async) whether a Matrix user id is an account this process speaks for: a Mind is not a person to open a DM with
   classifyPose = async () => "neutral",
+  managePresence = true,
+  acceptInvites = true,
+  listenDirect = true,
+  auditRoom = null,
+  modAllowedRooms = [],
+  protectedUsers = [],
+  dailyModCap = 20,
 }) {
   if (!persona || !homeserver || !token || !rooms?.length) throw new Error("persona, homeserver, rooms and token are required");
   const say = message => log(redact(String(message), token));
   const roomIdByAlias = new Map();
   const aliasByRoomId = new Map();
   const joinedAliases = new Set();
+  const joinTargets = auditRoom && !rooms.includes(auditRoom) ? [...rooms, auditRoom] : [...rooms];
+  const modAllowedSet = new Set(modAllowedRooms ?? []);
+  const protectedSet = new Set(protectedUsers ?? []);
+  let auditRoomId = null;
+  let modDay = null;
+  let modCount = 0;
   const freshRooms = new Set(); // joined by this process since the last sync: their history is context, not mail
   const directRooms = new Set(); // room ids the account marks as DMs (m.direct)
   const displayNames = new Map();
@@ -258,6 +298,7 @@ export function createMouth({
   // released; one received while braked waits for the release. An invitation from any other server is
   // declined. A same-server invitation to a room that is not a DM is not ours to accept and is dropped.
   async function answerInvites() {
+    if (!acceptInvites) return;
     for (const [roomId, invite] of [...invites]) {
       try {
         const room = encodeURIComponent(roomId);
@@ -279,7 +320,7 @@ export function createMouth({
       }
     }
   }
-  const unjoined = () => joinedAliases.size < rooms.length;
+  const unjoined = () => joinTargets.some(a => !joinedAliases.has(a));
   // The rooms this Persona may speak in: a configured room she has joined, or one of her DMs. One rule for send and for the tail.
   const speakableRoomId = alias => joinedAliases.has(alias) ? roomIdByAlias.get(alias) : directRooms.has(alias) ? alias : null;
 
@@ -288,7 +329,7 @@ export function createMouth({
   async function ensureRooms() {
     const member = new Set((await matrix("GET", "/joined_rooms")).joined_rooms ?? []);
     let free = null;
-    for (const alias of rooms.filter(a => !joinedAliases.has(a))) {
+    for (const alias of joinTargets.filter(a => !joinedAliases.has(a))) {
       try {
         let roomId = roomIdByAlias.get(alias);
         if (!roomId) ({ room_id: roomId } = await matrix("GET", `/directory/room/${encodeURIComponent(alias)}`));
@@ -299,7 +340,11 @@ export function createMouth({
           await matrix("POST", `/join/${encodeURIComponent(roomId)}`, {});
           freshRooms.add(roomId);
         }
-        aliasByRoomId.set(roomId, alias);
+        if (alias === auditRoom) {
+          auditRoomId = roomId;
+        } else {
+          aliasByRoomId.set(roomId, alias);
+        }
         joinedAliases.add(alias);
       } catch (error) {
         say(`room ${alias} not joined: ${error.message}`);
@@ -580,6 +625,7 @@ export function createMouth({
   const presenceFor = free => !free ? "offline" : now() < activeUntil ? "online" : "unavailable";
   const touch = () => { activeUntil = now() + presenceGraceMs; };
   async function setPresence(free) {
+    if (!managePresence) return;
     let wanted = presenceFor(free);
     if (wanted === lastPresence) return;
     if (wanted !== "offline" && !(await released())) wanted = "offline"; // never PUT a present state on a stale brake read
@@ -601,18 +647,21 @@ export function createMouth({
     if (pending.length >= maxPending) return []; // unanswered mail is not outrun: the position stays where it is
     const filter = encodeURIComponent(JSON.stringify({ room: { timeline: { limit: CONTEXT } } }));
     const since = cursor === null ? "" : `&since=${encodeURIComponent(cursor)}`;
-    const stateSent = presenceFor(free); // the state this poll carries, fixed before the poll: the grace may pass while it is open
+    const stateSent = managePresence ? presenceFor(free) : "offline"; // the state this poll carries, fixed before the poll: the grace may pass while it is open
     const reply = await matrix("GET", `/sync?timeout=${cursor === null ? 0 : syncTimeoutMs}&set_presence=${stateSent}&filter=${filter}${since}`);
-    if (free) lastPresence = stateSent; // a braked round's offline is only believed once its own PUT lands
+    if (managePresence && free) lastPresence = stateSent; // a braked round's offline is only believed once its own PUT lands
     const baseline = cursor === null; // first ever sync: history is context, not mail
     for (const event of reply.account_data?.events ?? []) if (event.type === "m.direct") noteDirect(event.content);
-    noteInvites(reply.rooms?.invite);
-    await answerInvites(); // each join re-reads the brake, as send does
+    if (acceptInvites) {
+      noteInvites(reply.rooms?.invite);
+      await answerInvites(); // each join re-reads the brake, as send does
+    }
     const made = [];
     const round = new Map();
     let truncated = false; // the pending cap was reached inside this round
     rounds: for (const [roomId, room] of Object.entries(reply.rooms?.join ?? {})) {
-      const alias = aliasByRoomId.get(roomId) ?? (directRooms.has(roomId) ? roomId : undefined);
+      if (roomId === auditRoomId) continue;
+      const alias = aliasByRoomId.get(roomId) ?? (listenDirect && directRooms.has(roomId) ? roomId : undefined);
       if (!alias) continue;
       for (const event of [...(room.state?.events ?? []), ...(room.timeline?.events ?? [])]) {
         const shown = event.content?.displayname;
@@ -728,9 +777,15 @@ export function createMouth({
   // the same order. A room with nothing to show because it is quiet is not a gap. A mouth that has not started knows no room but the
   // configured ones, and all of those are gaps.
   async function tail() {
-    if (!started) return { lines: [], gaps: [...rooms], rooms: [...rooms] };
+    if (!started) {
+      const visible = rooms.filter(a => a !== auditRoom);
+      return { lines: [], gaps: [...visible], rooms: [...visible] };
+    }
     const targets = new Set();
-    for (const alias of [...joinedAliases, ...directRooms]) { const id = speakableRoomId(alias); if (id) targets.add(id); }
+    for (const alias of [...[...joinedAliases].filter(a => a !== auditRoom), ...(listenDirect ? directRooms : [])]) {
+      const id = speakableRoomId(alias);
+      if (id && id !== auditRoomId) targets.add(id);
+    }
     const gapped = new Set();
     const perRoom = await Promise.all([...targets].map(async roomId => {
       const alias = aliasByRoomId.get(roomId) ?? roomId;
@@ -763,9 +818,13 @@ export function createMouth({
   }
   // The rooms `tail` would read, in its order: what a reply names as unread when the read itself fails outright.
   function speakableRooms() {
+    if (!started) return rooms.filter(a => a !== auditRoom);
     const ids = new Set();
-    for (const alias of [...joinedAliases, ...directRooms]) { const id = speakableRoomId(alias); if (id) ids.add(id); }
-    return started ? [...ids].map(id => aliasByRoomId.get(id) ?? id) : [...rooms];
+    for (const alias of [...[...joinedAliases].filter(a => a !== auditRoom), ...(listenDirect ? directRooms : [])]) {
+      const id = speakableRoomId(alias);
+      if (id && id !== auditRoomId) ids.add(id);
+    }
+    return [...ids].map(id => aliasByRoomId.get(id) ?? id);
   }
 
   function pendingAfter(afterSeq) {
@@ -1065,6 +1124,169 @@ export function createMouth({
     }
   }
 
+  const MOD_EVENT_TYPES = new Set(["m.room.message", "m.reaction", "m.sticker"]);
+  const currentModCount = () => {
+    const today = dayOf(now());
+    if (modDay !== today) {
+      modDay = today;
+      modCount = 0;
+    }
+    return modCount;
+  };
+  const incrementModCount = () => {
+    currentModCount();
+    modCount++;
+  };
+  function resolveModRoom(room) {
+    if (!docs.isFetchId("#", room) && !docs.isFetchId("!", room)) return null;
+    if (room.startsWith("#")) {
+      if (room === auditRoom || !modAllowedSet.has(room)) return null;
+      const roomId = roomIdByAlias.get(room);
+      if (!roomId || roomId === auditRoomId || directRooms.has(roomId)) return null;
+      return { roomId, alias: room };
+    }
+    if (room === auditRoomId || directRooms.has(room)) return null;
+    const alias = aliasByRoomId.get(room);
+    if (!alias || alias === auditRoom || !modAllowedSet.has(alias)) return null;
+    return { roomId: room, alias };
+  }
+  async function isProtectedTarget(roomId, userId) {
+    if (userId === selfId || protectedSet.has(userId)) return true;
+    try {
+      if (await isServed(userId)) return true;
+    } catch {
+      return true;
+    }
+    try {
+      const enc = encodeURIComponent;
+      const [create, powerLevels] = await Promise.all([
+        matrix("GET", `/rooms/${enc(roomId)}/state/m.room.create`, undefined, API, AbortSignal.timeout(sendTimeoutMs)),
+        matrix("GET", `/rooms/${enc(roomId)}/state/m.room.power_levels`, undefined, API, AbortSignal.timeout(sendTimeoutMs)),
+      ]);
+      const createContent = create && typeof create === "object" && !Array.isArray(create)
+        ? (create.content && typeof create.content === "object" && !Array.isArray(create.content) ? create.content : create)
+        : null;
+      const pl = powerLevels && typeof powerLevels === "object" && !Array.isArray(powerLevels)
+        ? (powerLevels.content && typeof powerLevels.content === "object" && !Array.isArray(powerLevels.content) ? powerLevels.content : powerLevels)
+        : null;
+      if (!createContent || !pl) return true;
+      if (createContent.creator === userId) return true;
+      if (Array.isArray(createContent.additional_creators) && createContent.additional_creators.includes(userId)) return true;
+      if (typeof create?.sender === "string" && create.sender === userId) return true;
+      const level = pl.users?.[userId] ?? pl.users_default ?? 0;
+      if (typeof level !== "number" || !Number.isFinite(level) || level >= 50) return true;
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  async function postModAudit(requestId, body) {
+    if (!auditRoomId) {
+      if (auditRoom) say(`mod audit skipped: ${auditRoom} not resolved`);
+      return null;
+    }
+    try {
+      const enc = encodeURIComponent;
+      const txnId = `audit-${requestId}`;
+      const sent = await matrix("PUT", `/rooms/${enc(auditRoomId)}/send/m.room.message/${enc(txnId)}`, { msgtype: "m.notice", body }, API, AbortSignal.timeout(sendTimeoutMs));
+      return typeof sent?.event_id === "string" && sent.event_id !== "" ? sent.event_id : null;
+    } catch (error) {
+      say(`mod audit notice failed: ${error?.message ?? String(error)}`);
+      return null;
+    }
+  }
+  async function redactEvent({ requestId, persona: asked, room, eventId, reason }) {
+    const refuse = outcome => ({ requestId, outcome, roomId: null, eventId: null, auditEventId: null });
+    if (asked !== persona) return refuse("PersonaMismatch");
+    if (!(await released())) return refuse("Brake");
+    if (typeof reason !== "string" || reason.trim() === "") return refuse("EmptyReason");
+    if (!docs.isFetchId("$", eventId)) return refuse("EventNotFound");
+    if (modAllowedSet.size === 0) return refuse("RoomNotAllowed");
+    const cleanReason = docs.clip(reason.trim(), docs.maxReasonBytes);
+    try {
+      if (!started || unjoined()) await start();
+      const resolved = resolveModRoom(room);
+      if (!resolved) return refuse("RoomNotAllowed");
+      const { roomId, alias } = resolved;
+      const enc = encodeURIComponent;
+      return await gate.run(roomId, async () => {
+        if (!(await released())) return refuse("Brake");
+        if (currentModCount() >= dailyModCap) return refuse("DailyLimit");
+        let event;
+        try {
+          event = await matrix("GET", `/rooms/${enc(roomId)}/event/${enc(eventId)}`, undefined, API, AbortSignal.timeout(sendTimeoutMs));
+        } catch (error) {
+          if (error.status === 404) return refuse("EventNotFound");
+          if (error.status === 403) return refuse("Forbidden");
+          throw error;
+        }
+        if (!event || typeof event !== "object" || (event.room_id !== undefined && event.room_id !== roomId)) return refuse("EventNotFound");
+        if (event.unsigned?.redacted_because !== undefined) return refuse("AlreadyRedacted");
+        if (event.state_key !== undefined || !MOD_EVENT_TYPES.has(event.type)) return refuse("ProtectedEvent");
+        if (!docs.isMatrixId("@", event.sender) || await isProtectedTarget(roomId, event.sender)) return refuse("ProtectedUser");
+        let res;
+        try {
+          res = await matrix("PUT", `/rooms/${enc(roomId)}/redact/${enc(eventId)}/${enc(requestId)}`, { reason: cleanReason }, API, AbortSignal.timeout(sendTimeoutMs));
+        } catch (error) {
+          if (error.status === 403) return refuse("Forbidden");
+          throw error;
+        }
+        incrementModCount();
+        const redactionId = typeof res?.event_id === "string" ? res.event_id : "";
+        const body = `[mod] redact in ${alias} event=${eventId} author=${event.sender} redaction=${redactionId} reason=${JSON.stringify(cleanReason)}`;
+        const auditEventId = await postModAudit(requestId, body);
+        return { requestId, outcome: "Redacted", roomId, eventId, auditEventId };
+      });
+    } catch (error) {
+      say(`redact failed: ${error?.message ?? String(error)}`);
+      return refuse("RedactFailed");
+    }
+  }
+  async function kick({ requestId, persona: asked, room, userId, reason }) {
+    const refuse = outcome => ({ requestId, outcome, roomId: null, auditEventId: null });
+    if (asked !== persona) return refuse("PersonaMismatch");
+    if (!(await released())) return refuse("Brake");
+    if (typeof reason !== "string" || reason.trim() === "") return refuse("EmptyReason");
+    if (!docs.isMatrixId("@", userId)) return refuse("NotInRoom");
+    if (modAllowedSet.size === 0) return refuse("RoomNotAllowed");
+    const cleanReason = docs.clip(reason.trim(), docs.maxReasonBytes);
+    try {
+      if (!started || unjoined()) await start();
+      const resolved = resolveModRoom(room);
+      if (!resolved) return refuse("RoomNotAllowed");
+      const { roomId, alias } = resolved;
+      const enc = encodeURIComponent;
+      return await gate.run(roomId, async () => {
+        if (!(await released())) return refuse("Brake");
+        if (currentModCount() >= dailyModCap) return refuse("DailyLimit");
+        if (await isProtectedTarget(roomId, userId)) return refuse("ProtectedUser");
+        let member;
+        try {
+          member = await matrix("GET", `/rooms/${enc(roomId)}/state/m.room.member/${enc(userId)}`, undefined, API, AbortSignal.timeout(sendTimeoutMs));
+        } catch (error) {
+          if (error.status === 404) return refuse("NotInRoom");
+          if (error.status === 403) return refuse("Forbidden");
+          throw error;
+        }
+        const membership = member?.content?.membership ?? member?.membership;
+        if (!["join", "invite"].includes(membership)) return refuse("NotInRoom");
+        try {
+          await matrix("POST", `/rooms/${enc(roomId)}/kick`, { user_id: userId, reason: cleanReason }, API, AbortSignal.timeout(sendTimeoutMs));
+        } catch (error) {
+          if (error.status === 403) return refuse("Forbidden");
+          throw error;
+        }
+        incrementModCount();
+        const body = `[mod] kick ${userId} in ${alias} reason=${JSON.stringify(cleanReason)}`;
+        const auditEventId = await postModAudit(requestId, body);
+        return { requestId, outcome: "Kicked", roomId, auditEventId };
+      });
+    } catch (error) {
+      say(`kick failed: ${error?.message ?? String(error)}`);
+      return refuse("KickFailed");
+    }
+  }
+
   async function run(signal) {
     const pause = ms => new Promise(r => { const t = setTimeout(r, ms); signal?.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true }); });
     while (!signal?.aborted) {
@@ -1080,7 +1302,7 @@ export function createMouth({
 
   // A plain copy of the follow memory, for tests: anchors with their counted senders, the sender ring, and how many cap entries are held.
   const followState = () => ({ engagements: [...engagements].map(([room, e]) => ({ room, from: e.from, ends: e.ends, counted: [...e.counted] })), spoke: [...spoke].map(([room, ring]) => ({ room, senders: ring.map(r => r.sender) })), followsGiven: followsGiven.size });
-  return { followState, start, syncOnce, ack, read, pendingAfter, tail, speakableRooms, send, openDirect, fetchAttachment, run, get userId() { return selfId; }, get pendingCount() { return pending.length; } };
+  return { followState, start, syncOnce, ack, read, pendingAfter, tail, speakableRooms, send, openDirect, fetchAttachment, redact: redactEvent, kick, run, get userId() { return selfId; }, get pendingCount() { return pending.length; } };
 }
 
 // The log's word for a failure: error class and HTTP status only, never the message (it can hold a URL, an mxc or a sender-chosen id).
@@ -1182,7 +1404,7 @@ export async function startChatEndpoint({ mouths, runtime, port, connectionKey, 
   const respond = (peer, persona, kind, recordKey, tuple) => server.send(peer, "schema", msgpack.encode(cultnet.encodeCultNetMessageForWire(
     docs.envelope({ kind, recordKey, payload: msgpack.encode(tuple), sourceRuntimeId: runtimeId, sourceAgentId: persona, sourceRole: "bifrost-persona-matrix-mouth" }), "cultnet.schema.v0")));
   const refuseUnknown = (peer, persona) => respond(peer, persona, docs.kinds.refusal, persona, docs.refusalTuple({ persona, refusal: "UnknownPersona" }));
-  const served = [docs.kinds.pendingRequest, docs.kinds.pendingRequestV3, ...(replyLink ? [docs.kinds.pendingRequestV4] : []), docs.kinds.ack, docs.kinds.read, docs.kinds.sendRequest, docs.kinds.sendRequestV2, docs.kinds.sendRequestV3, docs.kinds.sendRequestV4, docs.kinds.openDirectRequest, docs.kinds.openDirectRequestV2, ...(fetchEnabled ? [docs.kinds.fetchRequest] : [])];
+  const served = [docs.kinds.pendingRequest, docs.kinds.pendingRequestV3, ...(replyLink ? [docs.kinds.pendingRequestV4] : []), docs.kinds.ack, docs.kinds.read, docs.kinds.sendRequest, docs.kinds.sendRequestV2, docs.kinds.sendRequestV3, docs.kinds.sendRequestV4, docs.kinds.openDirectRequest, docs.kinds.openDirectRequestV2, docs.kinds.redactRequest, docs.kinds.kickRequest, ...(fetchEnabled ? [docs.kinds.fetchRequest] : [])];
   const handle = async ({ peer, channelId, payload }) => {
     try {
       if (channelId !== "schema") throw new Error("chat request arrived on a foreign channel");
@@ -1204,6 +1426,16 @@ export async function startChatEndpoint({ mouths, runtime, port, connectionKey, 
         const mouth = mouths.get(request.persona);
         const receipt = mouth ? await mouth.fetchAttachment(request) : { requestId: request.requestId, outcome: "UnknownPersona", roomId: null, image: null, receipt: null };
         respond(peer, request.persona, docs.kinds.fetchReceipt, receipt.requestId, docs.fetchReceiptTuple(receipt));
+      } else if (document.schemaId === docs.kinds.redactRequest) {
+        const request = docs.parseRedactRequest(tuple);
+        const mouth = mouths.get(request.persona);
+        const receipt = mouth ? await mouth.redact(request) : { requestId: request.requestId, outcome: "UnknownPersona", roomId: null, eventId: null, auditEventId: null };
+        respond(peer, request.persona, docs.kinds.redactReceipt, receipt.requestId, docs.redactReceiptTuple(receipt));
+      } else if (document.schemaId === docs.kinds.kickRequest) {
+        const request = docs.parseKickRequest(tuple);
+        const mouth = mouths.get(request.persona);
+        const receipt = mouth ? await mouth.kick(request) : { requestId: request.requestId, outcome: "UnknownPersona", roomId: null, auditEventId: null };
+        respond(peer, request.persona, docs.kinds.kickReceipt, receipt.requestId, docs.kickReceiptTuple(receipt));
       } else if (document.schemaId === docs.kinds.pendingRequest || document.schemaId === docs.kinds.pendingRequestV3 || document.schemaId === docs.kinds.pendingRequestV4) {
         const v4 = document.schemaId === docs.kinds.pendingRequestV4; // only reachable with replyLink: `served` drops it otherwise
         const v3 = v4 || document.schemaId === docs.kinds.pendingRequestV3; // the kind asked by names the answer: v1 gets the 12-field v2 answer, as before
@@ -1326,6 +1558,54 @@ export function roomsFor(env, persona) {
   return [...new Set([...list(required(env, "MATRIX_ROOMS")), ...project])];
 }
 
+const modVarSuffix = slug => slug.toUpperCase().replace(/[.-]/g, "_");
+
+export function modMouthConfigsFromEnv(env, { personas, serverName }) {
+  const list = text => text.split(",").map(s => s.trim()).filter(Boolean);
+  const modMouths = list(env.MOD_MOUTHS ?? "");
+  if (new Set(modMouths).size !== modMouths.length || !modMouths.every(m => SLUG.test(m))) {
+    throw new Error("MOD_MOUTHS must be distinct slugs");
+  }
+  const overlap = modMouths.find(m => personas.includes(m));
+  if (overlap) throw new Error(`MOD_MOUTHS must be disjoint from PERSONAS: ${overlap}`);
+  if (new Set(modMouths.map(modVarSuffix)).size !== modMouths.length) {
+    throw new Error("MOD_MOUTHS must map to distinct MOD_TOKEN_<SLUG> / MOD_ROOMS_<SLUG> variables");
+  }
+  const personaSet = new Set(personas);
+  const modConfigs = modMouths.map(m => {
+    const S = modVarSuffix(m);
+    const tokenPersona = required(env, `MOD_TOKEN_${S}`).trim();
+    if (!personaSet.has(tokenPersona)) throw new Error(`MOD_TOKEN_${S} (${tokenPersona}) must be in PERSONAS`);
+    const modRooms = [...new Set(list(required(env, `MOD_ROOMS_${S}`)))];
+    if (modRooms.length === 0) throw new Error(`MOD_ROOMS_${S} must list at least one room alias`);
+    const badRoom = modRooms.find(alias => !ROOM_ALIAS.test(alias));
+    if (badRoom) throw new Error(`MOD_ROOMS_${S} has a malformed room alias: ${JSON.stringify(badRoom)} (expected #name:server)`);
+    const perSlugAudit = (env[`MOD_AUDIT_ROOM_${S}`] ?? "").trim();
+    const sharedAudit = (env.MOD_AUDIT_ROOM ?? "").trim();
+    const auditRaw = perSlugAudit || sharedAudit;
+    const auditRoom = auditRaw === "" ? null : auditRaw;
+    if (auditRoom !== null && !ROOM_ALIAS.test(auditRoom)) {
+      throw new Error(`MOD_AUDIT_ROOM${perSlugAudit ? `_${S}` : ""} has a malformed room alias: ${JSON.stringify(auditRoom)} (expected #name:server)`);
+    }
+    if (auditRoom !== null && modRooms.includes(auditRoom)) {
+      throw new Error(`audit room ${auditRoom} must not overlap MOD_ROOMS_${S}`);
+    }
+    return { persona: m, tokenPersona, modRooms, auditRoom };
+  });
+  const extraProtected = list(env.MOD_PROTECTED_USERS ?? "");
+  for (const user of extraProtected) {
+    if (!docs.isMatrixId("@", user)) throw new Error(`MOD_PROTECTED_USERS has an invalid Matrix user id: ${JSON.stringify(user)}`);
+  }
+  const protectedUsers = [...new Set([...personas.map(p => `@${p}:${serverName}`), ...extraProtected])];
+  let dailyModCap = 20;
+  if (env.MOD_DAILY_CAP !== undefined && env.MOD_DAILY_CAP.trim() !== "") {
+    const rawCap = env.MOD_DAILY_CAP.trim();
+    if (!/^\d+$/.test(rawCap)) throw new Error("MOD_DAILY_CAP must be a non-negative integer");
+    dailyModCap = Number.parseInt(rawCap, 10);
+  }
+  return { modConfigs, protectedUsers, dailyModCap };
+}
+
 // PERSONAS is the comma-separated list of Persona slugs this process speaks for.
 // Each slug names its credential (matrix-token-<slug>), its cursor directory under
 // STATE_DIRECTORY, its image store at IMAGE_STORE_ROOT/<slug> (optional) and its brake at CONTROL_ROOT/<slug>/control.cc.
@@ -1333,6 +1613,8 @@ export async function main(env = process.env) {
   const personas = required(env, "PERSONAS").split(",").map(s => s.trim()).filter(Boolean);
   if (personas.length === 0 || new Set(personas).size !== personas.length || !personas.every(p => SLUG.test(p))) throw new Error("PERSONAS must be distinct slugs");
   if (new Set(personas.map(projectRoomsVariable)).size !== personas.length) throw new Error("PERSONAS must map to distinct MATRIX_ROOMS_<SLUG> variables");
+  const serverName = required(env, "MATRIX_SERVER_NAME");
+  const { modConfigs, protectedUsers, dailyModCap } = modMouthConfigsFromEnv(env, { personas, serverName });
   const tokens = new Map(personas.map(p => [p, credential(env, `matrix-token-${p}`)]));
   const chatKey = credential(env, "chat-key");
   const secrets = [...tokens.values(), chatKey];
@@ -1340,7 +1622,6 @@ export async function main(env = process.env) {
     const runtime = loadRuntime(resolve(env.CULTLIB_ROOT ?? resolve(import.meta.dirname, "..", "..", "CultLib")));
     const log = line => console.error(redact(line, secrets));
     const homeserver = required(env, "MATRIX_HOMESERVER").replace(/\/$/, "");
-    const serverName = required(env, "MATRIX_SERVER_NAME");
     const roomsByPersona = new Map(personas.map(persona => [persona, roomsFor(env, persona)]));
     const stateRoot = required(env, "STATE_DIRECTORY");
     const controlRoot = env.CONTROL_ROOT ?? "/etc/gamecult/minds";
@@ -1349,15 +1630,36 @@ export async function main(env = process.env) {
     const fetchEnabled = fetchFromEnv(env);
     const replyLink = replyLinkFromEnv(env); // default off: Huginn pins the v3 tuple bytes until it reads v4
     const classifyPose = createPoseClassifier({ url: poseClassifierUrlFromEnv(env), timeoutMs: poseClassifierTimeoutFromEnv(env), log });
-    const mouths = new Map(personas.map(persona => {
+    const mouths = new Map();
+    const isServed = async id => {
+      await Promise.all([...mouths.values()].map(m => m.start().catch(() => {})));
+      return [...mouths.values()].some(m => m.userId === id);
+    };
+    for (const persona of personas) {
       mkdirSync(join(stateRoot, persona), { recursive: true });
-      return [persona, createMouth({
-        persona, homeserver, serverName, rooms: roomsByPersona.get(persona), token: tokens.get(persona), gate, replyLink, follow: followFromEnv(env), classifyPose, isServed: async id => { await Promise.all([...mouths.values()].map(m => m.start().catch(() => {}))); return [...mouths.values()].some(m => m.userId === id); }, log: line => log(`${persona}: ${line}`),
+      mouths.set(persona, createMouth({
+        persona, homeserver, serverName, rooms: roomsByPersona.get(persona), token: tokens.get(persona), gate, replyLink, follow: followFromEnv(env), classifyPose, isServed, log: line => log(`${persona}: ${line}`),
         images: imageRoot ? createImageStore({ root: join(imageRoot, persona), log: line => log(`${persona}: ${line}`) }) : null,
         state: cultcacheState({ runtime, path: join(stateRoot, persona, "cursor.cc") }),
         brake: createBrakeReader({ controlPath: join(controlRoot, persona, "control.cc"), readStore: runtime.readSingleFileStore, decode: runtime.msgpack.decode }),
-      })];
-    }));
+      }));
+    }
+    for (const mod of modConfigs) {
+      mkdirSync(join(stateRoot, mod.persona), { recursive: true });
+      mouths.set(mod.persona, createMouth({
+        persona: mod.persona, homeserver, serverName, rooms: mod.modRooms, token: tokens.get(mod.tokenPersona), gate, replyLink, follow: false, classifyPose, isServed, log: line => log(`${mod.persona}: ${line}`),
+        images: null,
+        state: cultcacheState({ runtime, path: join(stateRoot, mod.persona, "cursor.cc") }),
+        brake: createBrakeReader({ controlPath: join(controlRoot, mod.persona, "control.cc"), readStore: runtime.readSingleFileStore, decode: runtime.msgpack.decode }),
+        managePresence: false,
+        acceptInvites: false,
+        listenDirect: false,
+        auditRoom: mod.auditRoom,
+        modAllowedRooms: mod.modRooms,
+        protectedUsers,
+        dailyModCap,
+      }));
+    }
     const listen = required(env, "CHAT_RUDP_LISTEN"); // host:port, loopback
     const colon = listen.lastIndexOf(":");
     await startChatEndpoint({ mouths, runtime, host: listen.slice(0, colon), port: Number(listen.slice(colon + 1)), connectionKey: chatKey, runtimeId: "bifrost-persona-mouth", log, replyLink, fetchEnabled });
