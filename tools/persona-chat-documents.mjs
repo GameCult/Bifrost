@@ -267,11 +267,9 @@ export function parseFetchReceipt(t) {
 }
 
 function modReason(v) {
-  if (typeof v !== "string") throw new Error("reason must be a non-empty string");
-  const trimmed = v.trim();
-  if (trimmed === "") throw new Error("reason must be a non-empty string");
-  if (Buffer.byteLength(trimmed, "utf8") > maxReasonBytes) throw new Error(`reason is over ${maxReasonBytes} bytes`);
-  return trimmed;
+  if (typeof v !== "string") throw new Error("reason must be a string");
+  if (Buffer.byteLength(v, "utf8") > maxReasonBytes) throw new Error(`reason is over ${maxReasonBytes} bytes`);
+  return v;
 }
 
 export function redactRequestTuple({ requestId, persona, room, eventId, reason }) {
@@ -284,9 +282,12 @@ export function parseRedactRequest(t) {
 
 function checkRedactReceipt(outcome, roomId, eventId, auditEventId) {
   if (!redactOutcomes.includes(outcome)) throw new Error(`unknown redact outcome ${String(outcome)}`);
-  const redacted = outcome === "Redacted";
-  if (redacted !== (roomId !== null && eventId !== null) || (!redacted && (roomId !== null || eventId !== null || auditEventId !== null))) {
-    throw new Error("room_id and event_id are present exactly for Redacted, and audit_event_id only for Redacted");
+  const hasTarget = outcome === "Redacted" || outcome === "AlreadyRedacted";
+  if (hasTarget !== (roomId !== null && eventId !== null) || (!hasTarget && (roomId !== null || eventId !== null))) {
+    throw new Error("room_id and event_id are present exactly for Redacted and AlreadyRedacted");
+  }
+  if (outcome !== "Redacted" && auditEventId !== null) {
+    throw new Error("audit_event_id is allowed only for Redacted");
   }
 }
 export function redactReceiptTuple({ requestId, outcome, roomId = null, eventId = null, auditEventId = null }) {
@@ -305,12 +306,18 @@ export function parseRedactReceipt(t) {
   };
 }
 
+function modUserId(v) {
+  if (typeof v !== "string") throw new Error("user_id must be a string");
+  if (Buffer.byteLength(v, "utf8") > maxFetchIdBytes) throw new Error(`user_id is over ${maxFetchIdBytes} bytes`);
+  return v;
+}
+
 export function kickRequestTuple({ requestId, persona, room, userId, reason }) {
-  return [text(requestId, "request_id"), text(persona, "persona"), fetchId(room, "room"), matrixId("@", userId, "user_id"), modReason(reason)];
+  return [text(requestId, "request_id"), text(persona, "persona"), fetchId(room, "room"), modUserId(userId), modReason(reason)];
 }
 export function parseKickRequest(t) {
   const [requestId, persona, room, userId, reason] = tuple(t, 5, "chat_kick_request");
-  return { requestId: text(requestId, "request_id"), persona: text(persona, "persona"), room: fetchId(room, "room"), userId: matrixId("@", userId, "user_id"), reason: modReason(reason) };
+  return { requestId: text(requestId, "request_id"), persona: text(persona, "persona"), room: fetchId(room, "room"), userId: modUserId(userId), reason: modReason(reason) };
 }
 
 function checkKickReceipt(outcome, roomId, auditEventId) {

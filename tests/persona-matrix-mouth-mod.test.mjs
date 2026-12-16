@@ -69,26 +69,30 @@ async function startFakeHomeserver({
 
   const rooms = new Map([
     [MEMES_ID, {
+      creator,
       create: createAsFullEvent
-        ? { type: "m.room.create", state_key: "", sender: creator, content: { room_version: "12", additional_creators: additionalCreators } }
+        ? { room_version: "12", ...(additionalCreators.length ? { additional_creators: additionalCreators } : {}) }
         : { creator, ...(additionalCreators.length ? { additional_creators: additionalCreators } : {}) },
       powerLevels,
       events: new Map(Object.entries(events)),
       members: new Map(Object.entries(members)),
     }],
     [OPERATOR_ID, {
+      creator: META,
       create: { creator: META },
       powerLevels: { users: { [META]: 100 }, users_default: 0 },
       events: new Map(),
       members: new Map([[VOID, { membership: "join" }], [META, { membership: "join" }]]),
     }],
     [GENERAL_ID, {
+      creator: META,
       create: { creator: META },
       powerLevels: { users: { [META]: 100 }, users_default: 0 },
       events: new Map(),
       members: new Map([[VOID, { membership: "join" }], [TROLL, { membership: "join" }]]),
     }],
     [DM_ID, {
+      creator: VOID,
       create: { creator: VOID },
       powerLevels: { users: { [VOID]: 100 }, users_default: 0 },
       events: new Map(),
@@ -100,6 +104,7 @@ async function startFakeHomeserver({
     failCreate,
     failPowerLevels,
     failAuditNotice,
+    forceContentOnlyCreate: false,
     joined: [...joined],
     eventStatusOverride: null,
     redactStatusOverride: null,
@@ -168,11 +173,15 @@ async function startFakeHomeserver({
         return reply(200, {});
       }
 
-      const createStateMatch = path.match(/^\/rooms\/([^/]+)\/state\/m\.room\.create$/);
+      const createStateMatch = path.match(/^\/rooms\/([^/]+)\/state\/m\.room\.create\/?$/);
       if (createStateMatch && req.method === "GET") {
         if (config.failCreate) return reply(typeof config.failCreate === "number" ? config.failCreate : 500, { errcode: "M_UNKNOWN" });
         const r = rooms.get(createStateMatch[1]);
-        return r ? reply(200, r.create) : reply(404, { errcode: "M_NOT_FOUND" });
+        if (!r) return reply(404, { errcode: "M_NOT_FOUND" });
+        if (url.searchParams.get("format") === "event" && !config.forceContentOnlyCreate) {
+          return reply(200, { type: "m.room.create", state_key: "", sender: r.creator, content: r.create });
+        }
+        return reply(200, r.create);
       }
       const plStateMatch = path.match(/^\/rooms\/([^/]+)\/state\/m\.room\.power_levels$/);
       if (plStateMatch && req.method === "GET") {
@@ -292,11 +301,15 @@ test("wire documents: redact & kick requests/receipts round-trip and enforce inv
   assert.deepEqual(docs.parseRedactReceipt(docs.redactReceiptTuple(rOk)), rOk);
   const rNoAudit = { requestId: "rr1", outcome: "Redacted", roomId: MEMES_ID, eventId: "$ev1", auditEventId: null };
   assert.deepEqual(docs.parseRedactReceipt(docs.redactReceiptTuple(rNoAudit)), rNoAudit);
-  const rRefused = { requestId: "rr1", outcome: "AlreadyRedacted", roomId: null, eventId: null, auditEventId: null };
+  const rAlready = { requestId: "rr1", outcome: "AlreadyRedacted", roomId: MEMES_ID, eventId: "$ev1", auditEventId: null };
+  assert.deepEqual(docs.parseRedactReceipt(docs.redactReceiptTuple(rAlready)), rAlready);
+  const rRefused = { requestId: "rr1", outcome: "Brake", roomId: null, eventId: null, auditEventId: null };
   assert.deepEqual(docs.parseRedactReceipt(docs.redactReceiptTuple(rRefused)), rRefused);
 
   assert.throws(() => docs.redactReceiptTuple({ requestId: "rr1", outcome: "Redacted", roomId: null, eventId: "$ev1", auditEventId: null }));
   assert.throws(() => docs.redactReceiptTuple({ requestId: "rr1", outcome: "Redacted", roomId: MEMES_ID, eventId: null, auditEventId: null }));
+  assert.throws(() => docs.redactReceiptTuple({ requestId: "rr1", outcome: "AlreadyRedacted", roomId: null, eventId: "$ev1", auditEventId: null }));
+  assert.throws(() => docs.redactReceiptTuple({ requestId: "rr1", outcome: "AlreadyRedacted", roomId: MEMES_ID, eventId: "$ev1", auditEventId: "$aud1" }));
   assert.throws(() => docs.redactReceiptTuple({ requestId: "rr1", outcome: "Brake", roomId: MEMES_ID, eventId: null, auditEventId: null }));
   assert.throws(() => docs.redactReceiptTuple({ requestId: "rr1", outcome: "Brake", roomId: null, eventId: null, auditEventId: "$aud1" }));
   assert.throws(() => docs.parseRedactReceipt(["rr1", "Unknown", null, null, null]));
@@ -318,21 +331,23 @@ test("wire documents: redact & kick requests/receipts round-trip and enforce inv
   assert.throws(() => docs.kickReceiptTuple({ requestId: "kr1", outcome: "NotInRoom", roomId: null, auditEventId: "$aud2" }));
   assert.throws(() => docs.parseKickReceipt(["kr1", "Unknown", null, null]));
 
-  // Bounds on room, eventId, userId, reason
+  // Bounds on room, eventId, userId, reason (empty reason & malformed userId stay parseable for RUDP EmptyReason/NotInRoom receipts)
   assert.throws(() => docs.redactRequestTuple({ ...rReq, room: "x".repeat(256) }));
   assert.throws(() => docs.redactRequestTuple({ ...rReq, eventId: "x".repeat(256) }));
-  assert.throws(() => docs.redactRequestTuple({ ...rReq, reason: "   " }));
   assert.throws(() => docs.redactRequestTuple({ ...rReq, reason: "x".repeat(501) }));
   assert.throws(() => docs.redactRequestTuple({ ...rReq, reason: "é".repeat(251) }));
-  assert.equal(docs.parseRedactRequest(docs.redactRequestTuple({ ...rReq, reason: "  trimmed  " })).reason, "trimmed");
-  assert.throws(() => docs.kickRequestTuple({ ...kReq, userId: "not-a-user" }));
-  assert.throws(() => docs.kickRequestTuple({ ...kReq, reason: "" }));
+  assert.throws(() => docs.redactRequestTuple({ ...rReq, reason: 123 }));
+  assert.deepEqual(docs.parseRedactRequest(docs.redactRequestTuple({ ...rReq, reason: "   " })).reason, "   ");
+  assert.deepEqual(docs.parseKickRequest(docs.kickRequestTuple({ ...kReq, userId: "not-a-user", reason: "" })), { ...kReq, userId: "not-a-user", reason: "" });
+  assert.throws(() => docs.kickRequestTuple({ ...kReq, userId: "x".repeat(256) }));
+  assert.throws(() => docs.kickRequestTuple({ ...kReq, reason: "x".repeat(501) }));
 });
 
-test("bodyText extracts hidden non-matrix.to http(s) links from formatted_body while ignoring mx-reply and verbatim links", () => {
+test("bodyText extracts hidden non-matrix.to http(s) links from formatted_body with all bypass defenses", () => {
   const hidden = bodyText({
     body: "totally normal meme",
     formatted_body: '<mx-reply><blockquote><a href="https://quoted.example/ignore">quote</a></blockquote></mx-reply>totally <a href="https://evil.example/phish">normal</a> <a href="https://matrix.to/#/@meta:gamecult.test">meta</a> meme',
+    "m.relates_to": { "m.in_reply_to": { event_id: "$parent" } },
   }, 4000);
   assert.equal(hidden, "totally normal meme [links: https://evil.example/phish]");
 
@@ -355,6 +370,46 @@ test("bodyText extracts hidden non-matrix.to http(s) links from formatted_body w
   }, 80);
   assert.ok(Buffer.byteLength(bounded, "utf8") <= 80);
   assert.ok(bounded.includes("[links: https://evil.example/cut]"));
+
+  // (1) data-href must not swallow href; (2) HTML entities decoded before URL/matrix.to/body checks;
+  // (3) unquoted href; (4) quoted > inside preceding attribute
+  const bypassed = bodyText({
+    body: "look https://already.example/?a=1&b=2",
+    formatted_body: [
+      '<a data-href="javascript:x" href="https://evil.example/data-attr">1</a>',
+      '<a href="https&#x3a;//evil.example/ent?a=1&amp;b=2">2</a>',
+      '<a href="https://already.example/?a=1&amp;b=2">3</a>',
+      '<a href="https://matrix.to&#x2f;#/@meta:gamecult.test">4</a>',
+      '<a href=https://evil.example/unquoted class=x>5</a>',
+      '<a title="a>b" href="https://evil.example/quoted-gt">6</a>',
+    ].join(" "),
+  }, 4000);
+  assert.equal(
+    bypassed,
+    "look https://already.example/?a=1&b=2 [links: https://evil.example/data-attr, https://evil.example/ent?a=1&b=2, https://evil.example/unquoted, https://evil.example/quoted-gt]",
+  );
+
+  // (5) suffixBytes >= maxBytes preserves [links: ...] prefix instead of dropping it
+  const tight = bodyText({
+    body: "innocent looking prefix text",
+    formatted_body: '<a href="https://evil.example/very/long/phishing/path/payload">click</a>',
+  }, 42);
+  assert.ok(Buffer.byteLength(tight, "utf8") <= 42);
+  assert.ok(tight.startsWith("[links: https://evil.example/"), `expected [links: prefix, got: ${tight}`);
+
+  // (6) <mx-reply> only stripped when m.relates_to.m.in_reply_to is present, and nested <mx-reply> stripped completely
+  const fakeReply = bodyText({
+    body: "not actually a reply",
+    formatted_body: '<mx-reply><a href="https://evil.example/in-fake-reply">trap</a></mx-reply>not actually a reply',
+  }, 4000);
+  assert.equal(fakeReply, "not actually a reply [links: https://evil.example/in-fake-reply]");
+
+  const nestedReply = bodyText({
+    body: "my real reply",
+    formatted_body: '<mx-reply><mx-reply><a href="https://quoted.example/inner">inner</a></mx-reply><a href="https://quoted.example/outer">outer</a></mx-reply>my real reply <a href="https://evil.example/real-link">x</a>',
+    "m.relates_to": { "m.in_reply_to": { event_id: "$parent" } },
+  }, 4000);
+  assert.equal(nestedReply, "my real reply [links: https://evil.example/real-link]");
 });
 
 test("redact happy paths (message, reaction, sticker) + #operator m.notice audit receipts + zero /ban calls", async () => {
@@ -378,18 +433,24 @@ test("redact happy paths (message, reaction, sticker) + #operator m.notice audit
     assert.equal(hs.notices[0].txnId, "audit-req-1");
     assert.equal(hs.notices[0].body.msgtype, "m.notice");
     assert.ok(!hs.notices[0].body.body.includes("\n"), "audit notice must be single-line");
-    assert.equal(hs.notices[0].body.body, `[mod] redact in ${MEMES_ALIAS} event=$m1 author=${TROLL} redaction=${hs.redactions[0].redactionEventId} reason="line 1\\nline 2"`);
+    assert.equal(hs.notices[0].body.body, `[mod] redact in ${MEMES_ALIAS} event=$m1 author=${TROLL} redaction=${hs.redactions[0].redactionEventId} reason="line 1 line 2"`);
 
     const res2 = await mouth.redact({ requestId: "req-2", persona: "void-mod", room: MEMES_ID, eventId: "$r1", reason: "bad reaction" });
     assert.equal(res2.outcome, "Redacted");
     const res3 = await mouth.redact({ requestId: "req-3", persona: "void-mod", room: MEMES_ALIAS, eventId: "$s1", reason: "bad sticker" });
     assert.equal(res3.outcome, "Redacted");
 
+    // Scrubs U+2028, U+2029, U+0085, and U+202E bidi override from #operator audit notices
+    const dirtyReason = "spam\u2028next\u2029para\u0085ctrl\u202Ebypass";
+    const res4 = await mouth.redact({ requestId: "req-4", persona: "void-mod", room: MEMES_ALIAS, eventId: "$m1", reason: dirtyReason });
+    assert.equal(res4.outcome, "Redacted");
+    assert.equal(hs.notices.at(-1).body.body, `[mod] redact in ${MEMES_ALIAS} event=$m1 author=${TROLL} redaction=${hs.redactions.at(-1).redactionEventId} reason="spam next paractrlbypass"`);
+
     assert.ok(hs.calls.every(c => !c.path.includes("/ban")), "zero /ban calls anywhere");
   } finally { await hs.close(); }
 });
 
-test("kick happy paths (joined and invited) + audit notice failure still returns Kicked/Redacted with auditEventId=null", async () => {
+test("kick happy paths (joined and invited) + audit scrubbing + audit notice failure + unconfigured auditRoom log", async () => {
   const hs = await startFakeHomeserver({
     events: {
       "$m1": { type: "m.room.message", event_id: "$m1", room_id: MEMES_ID, sender: TROLL, content: { body: "spam" } },
@@ -403,13 +464,13 @@ test("kick happy paths (joined and invited) + audit notice failure still returns
     const logs = [];
     const mouth = makeModMouth(hs, { log: l => logs.push(l) });
 
-    const k1 = await mouth.kick({ requestId: "k-1", persona: "void-mod", room: MEMES_ALIAS, userId: TROLL, reason: "  repeated spam  " });
+    const k1 = await mouth.kick({ requestId: "k-1", persona: "void-mod", room: MEMES_ALIAS, userId: TROLL, reason: "  repeated\u2028spam\u202E!  " });
     assert.equal(k1.outcome, "Kicked");
     assert.equal(k1.roomId, MEMES_ID);
     assert.ok(k1.auditEventId);
-    assert.deepEqual(hs.kicks[0], { roomId: MEMES_ID, body: { user_id: TROLL, reason: "repeated spam" } });
+    assert.deepEqual(hs.kicks[0], { roomId: MEMES_ID, body: { user_id: TROLL, reason: "repeated\u2028spam\u202E!" } });
     assert.equal(hs.notices[0].txnId, "audit-k-1");
-    assert.equal(hs.notices[0].body.body, `[mod] kick ${TROLL} in ${MEMES_ALIAS} reason="repeated spam"`);
+    assert.equal(hs.notices[0].body.body, `[mod] kick ${TROLL} in ${MEMES_ALIAS} reason="repeated spam!"`);
 
     const k2 = await mouth.kick({ requestId: "k-2", persona: "void-mod", room: MEMES_ID, userId: `@invited:${HS}`, reason: "revoke invite" });
     assert.equal(k2.outcome, "Kicked");
@@ -424,17 +485,27 @@ test("kick happy paths (joined and invited) + audit notice failure still returns
     assert.equal(kFail.auditEventId, null);
     assert.ok(logs.some(l => l.includes("mod audit notice failed")));
     assert.ok(logs.every(l => !l.includes("tok-void")));
+
+    // Unconfigured auditRoom logs explicitly
+    const noAuditLogs = [];
+    const noAuditMouth = makeModMouth(hs, { auditRoom: null, log: l => noAuditLogs.push(l) });
+    const kNoAud = await noAuditMouth.kick({ requestId: "k-no-aud", persona: "void-mod", room: MEMES_ALIAS, userId: TROLL, reason: "clean" });
+    assert.equal(kNoAud.outcome, "Kicked");
+    assert.equal(kNoAud.auditEventId, null);
+    assert.ok(noAuditLogs.some(l => l.includes("mod audit skipped: auditRoom not configured")));
+
     assert.ok(hs.calls.every(c => !c.path.includes("/ban")), "zero /ban calls anywhere");
   } finally { await hs.close(); }
 });
 
-test("redact outcomes: AlreadyRedacted, ProtectedEvent, EventNotFound, Forbidden, RedactFailed, EmptyReason, PersonaMismatch", async () => {
+test("redact outcomes: AlreadyRedacted (with roomId/eventId), ProtectedEvent, EventNotFound (incl. missing room_id), Forbidden, RedactFailed, EmptyReason, PersonaMismatch", async () => {
   const hs = await startFakeHomeserver({
     events: {
       "$already": { type: "m.room.message", event_id: "$already", room_id: MEMES_ID, sender: TROLL, content: {}, unsigned: { redacted_because: { event_id: "$x" } } },
       "$state": { type: "m.room.name", state_key: "", event_id: "$state", room_id: MEMES_ID, sender: TROLL, content: { name: "x" } },
       "$topic": { type: "m.room.topic", event_id: "$topic", room_id: MEMES_ID, sender: TROLL, content: { topic: "x" } },
       "$wrongRoom": { type: "m.room.message", event_id: "$wrongRoom", room_id: GENERAL_ID, sender: TROLL, content: { body: "x" } },
+      "$missingRoom": { type: "m.room.message", event_id: "$missingRoom", sender: TROLL, content: { body: "x" } },
       "$ok": { type: "m.room.message", event_id: "$ok", room_id: MEMES_ID, sender: TROLL, content: { body: "x" } },
     },
   });
@@ -445,7 +516,11 @@ test("redact outcomes: AlreadyRedacted, ProtectedEvent, EventNotFound, Forbidden
     assert.equal((await mouth.redact({ requestId: "3", persona: "void-mod", room: MEMES_ALIAS, eventId: "bad-id", reason: "r" })).outcome, "EventNotFound");
     assert.equal((await mouth.redact({ requestId: "4", persona: "void-mod", room: MEMES_ALIAS, eventId: "$missing", reason: "r" })).outcome, "EventNotFound");
     assert.equal((await mouth.redact({ requestId: "5", persona: "void-mod", room: MEMES_ALIAS, eventId: "$wrongRoom", reason: "r" })).outcome, "EventNotFound");
-    assert.equal((await mouth.redact({ requestId: "6", persona: "void-mod", room: MEMES_ALIAS, eventId: "$already", reason: "r" })).outcome, "AlreadyRedacted");
+    assert.equal((await mouth.redact({ requestId: "5b", persona: "void-mod", room: MEMES_ALIAS, eventId: "$missingRoom", reason: "r" })).outcome, "EventNotFound");
+    assert.deepEqual(
+      await mouth.redact({ requestId: "6", persona: "void-mod", room: MEMES_ALIAS, eventId: "$already", reason: "r" }),
+      { requestId: "6", outcome: "AlreadyRedacted", roomId: MEMES_ID, eventId: "$already", auditEventId: null },
+    );
     assert.equal((await mouth.redact({ requestId: "7", persona: "void-mod", room: MEMES_ALIAS, eventId: "$state", reason: "r" })).outcome, "ProtectedEvent");
     assert.equal((await mouth.redact({ requestId: "8", persona: "void-mod", room: MEMES_ALIAS, eventId: "$topic", reason: "r" })).outcome, "ProtectedEvent");
 
@@ -525,9 +600,19 @@ test("ProtectedUser guard: protected list, self, peer Minds, PL >= 50, room crea
     assert.equal((await mouth.kick({ requestId: "k-def-50", persona: "void-mod", room: MEMES_ALIAS, userId: DEFAULT_HIGH, reason: "test" })).outcome, "ProtectedUser");
     hs.rooms.get(MEMES_ID).powerLevels = { users: { [PL50]: 50 }, users_default: 0 };
 
-    // Full-event sender on m.room.create also protected
-    hs.rooms.get(MEMES_ID).create = { type: "m.room.create", state_key: "", sender: SENDER_CREATOR, content: { room_version: "12" } };
+    // Room v12 primary creator (absent from content.creator, additional_creators, power_levels.users, and protectedUsers)
+    const v12Room = hs.rooms.get(MEMES_ID);
+    v12Room.creator = SENDER_CREATOR;
+    v12Room.create = { room_version: "12" };
+    v12Room.events.set("$v12creator", { type: "m.room.message", event_id: "$v12creator", room_id: MEMES_ID, sender: SENDER_CREATOR, content: { body: "x" } });
+    assert.equal((await mouth.redact({ requestId: "r-v12", persona: "void-mod", room: MEMES_ALIAS, eventId: "$v12creator", reason: "test" })).outcome, "ProtectedUser");
     assert.equal((await mouth.kick({ requestId: "k-v12", persona: "void-mod", room: MEMES_ALIAS, userId: SENDER_CREATOR, reason: "test" })).outcome, "ProtectedUser");
+
+    // Stripped/content-only response (missing ?format=event full event wrapper) fails closed even for normal user
+    hs.config.forceContentOnlyCreate = true;
+    assert.equal((await mouth.redact({ requestId: "r-v12-strip", persona: "void-mod", room: MEMES_ALIAS, eventId: "$troll", reason: "test" })).outcome, "ProtectedUser");
+    assert.equal((await mouth.kick({ requestId: "k-v12-strip", persona: "void-mod", room: MEMES_ALIAS, userId: TROLL, reason: "test" })).outcome, "ProtectedUser");
+    hs.config.forceContentOnlyCreate = false;
 
     assert.equal(hs.redactions.length, 0);
     assert.equal(hs.kicks.length, 0);
@@ -848,6 +933,25 @@ test("end-to-end loopback RUDP startChatEndpoint dispatches redactRequest and ki
     sendFrame(docs.kinds.kickRequest, "rudp-k3", docs.kickRequestTuple({ requestId: "rudp-k3", persona: "ghost", room: MEMES_ALIAS, userId: TROLL, reason: "test" }), "ghost");
     doc = await p;
     assert.equal(docs.parseKickReceipt(msgpack.decode(doc.payload)).outcome, "UnknownPersona");
+
+    // 5. EmptyReason & bad userId -> NotInRoom travel back as typed RUDP receipts
+    p = nextReply();
+    sendFrame(docs.kinds.redactRequest, "rudp-empty-r", docs.redactRequestTuple({ requestId: "rudp-empty-r", persona: "void-mod", room: MEMES_ALIAS, eventId: "$m1", reason: "   " }), "void-mod");
+    doc = await p;
+    assert.equal(doc.schemaId, docs.kinds.redactReceipt);
+    assert.equal(docs.parseRedactReceipt(msgpack.decode(doc.payload)).outcome, "EmptyReason");
+
+    p = nextReply();
+    sendFrame(docs.kinds.kickRequest, "rudp-empty-k", docs.kickRequestTuple({ requestId: "rudp-empty-k", persona: "void-mod", room: MEMES_ALIAS, userId: TROLL, reason: "" }), "void-mod");
+    doc = await p;
+    assert.equal(doc.schemaId, docs.kinds.kickReceipt);
+    assert.equal(docs.parseKickReceipt(msgpack.decode(doc.payload)).outcome, "EmptyReason");
+
+    p = nextReply();
+    sendFrame(docs.kinds.kickRequest, "rudp-baduser-k", docs.kickRequestTuple({ requestId: "rudp-baduser-k", persona: "void-mod", room: MEMES_ALIAS, userId: "not-a-user", reason: "spam" }), "void-mod");
+    doc = await p;
+    assert.equal(doc.schemaId, docs.kinds.kickReceipt);
+    assert.equal(docs.parseKickReceipt(msgpack.decode(doc.payload)).outcome, "NotInRoom");
   } finally {
     server?.close();
     try { client?.close(); } catch { /* already closed */ }

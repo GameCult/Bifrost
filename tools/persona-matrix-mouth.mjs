@@ -150,13 +150,77 @@ const MEDIA_KIND = { "m.image": "image", "m.file": "file", "m.audio": "audio", "
 const MXC = /^mxc:\/\/[A-Za-z0-9.:_-]+\/[A-Za-z0-9_-]+$/;
 const MIME = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
 const FILENAME_BYTES = 255;
+const HTML_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+function decodeHtmlEntities(value) {
+  return value.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (full, dec, hex, named) => {
+    if (named) return HTML_ENTITIES[named.toLowerCase()];
+    const cp = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+    if (!Number.isSafeInteger(cp) || cp < 1 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return full;
+    return String.fromCodePoint(cp);
+  });
+}
+function stripMxReply(html) {
+  let out = "";
+  let depth = 0;
+  let i = 0;
+  const tagRe = /<\/?mx-reply(?:\s[^>]*)?>/gi;
+  let m;
+  while ((m = tagRe.exec(html)) !== null) {
+    if (depth === 0) out += html.slice(i, m.index);
+    if (m[0][1] === "/") {
+      if (depth > 0) depth--;
+    } else {
+      depth++;
+    }
+    i = tagRe.lastIndex;
+  }
+  if (depth === 0) out += html.slice(i);
+  return out;
+}
+function extractAnchorHrefs(html) {
+  const hrefs = [];
+  const tagStart = /<a(?=\s)/gi;
+  let m;
+  while ((m = tagStart.exec(html)) !== null) {
+    let i = m.index + 2;
+    while (i < html.length) {
+      while (i < html.length && /\s/.test(html[i])) i++;
+      if (i >= html.length || html[i] === ">") break;
+      if (html[i] === "/") { i++; continue; }
+      const nameStart = i;
+      while (i < html.length && !/[\s=>/]/.test(html[i])) i++;
+      const name = html.slice(nameStart, i).toLowerCase();
+      while (i < html.length && /\s/.test(html[i])) i++;
+      let value = null;
+      if (html[i] === "=") {
+        i++;
+        while (i < html.length && /\s/.test(html[i])) i++;
+        if (html[i] === '"' || html[i] === "'") {
+          const quote = html[i++];
+          const valStart = i;
+          while (i < html.length && html[i] !== quote) i++;
+          value = html.slice(valStart, i);
+          if (html[i] === quote) i++;
+        } else {
+          const valStart = i;
+          while (i < html.length && !/[\s>]/.test(html[i])) i++;
+          value = html.slice(valStart, i);
+        }
+      }
+      if (name === "href" && value !== null) hrefs.push(value);
+    }
+    tagStart.lastIndex = i + 1;
+  }
+  return hrefs;
+}
 function extractHiddenLinks(content) {
   if (typeof content?.formatted_body !== "string") return [];
-  const stripped = content.formatted_body.replace(/<mx-reply>[\s\S]*?<\/mx-reply>/gi, "");
+  const isReply = content?.["m.relates_to"]?.["m.in_reply_to"] != null;
+  const stripped = isReply ? stripMxReply(content.formatted_body) : content.formatted_body;
   const body = typeof content.body === "string" ? content.body : "";
   const seen = new Set();
-  for (const [, , rawHref] of stripped.matchAll(/<a\s[^>]*?href\s*=\s*(["'])(.*?)\1/gi)) {
-    const href = rawHref.trim();
+  for (const rawHref of extractAnchorHrefs(stripped)) {
+    const href = decodeHtmlEntities(rawHref).trim();
     if (!/^https?:\/\//i.test(href)) continue;
     let host;
     try { host = new URL(href).hostname.toLowerCase(); } catch { continue; }
@@ -192,7 +256,7 @@ export function bodyText(content, maxBytes, refused = null) {
   if (Buffer.byteLength(base + suffix, "utf8") <= maxBytes) return base + suffix;
   const suffixBytes = Buffer.byteLength(suffix, "utf8");
   if (suffixBytes < maxBytes) return docs.clip(base, maxBytes - suffixBytes) + suffix;
-  return docs.clip(`${base}${suffix}`, maxBytes);
+  return docs.clip(suffix.trimStart(), maxBytes);
 }
 
 // The one gate every mouth shares: run(roomId, fn) runs fn after every earlier fn on that room, and a
@@ -1150,6 +1214,10 @@ export function createMouth({
     if (!alias || alias === auditRoom || !modAllowedSet.has(alias)) return null;
     return { roomId: room, alias };
   }
+  const sanitizeAuditReason = r => r
+    .replace(/[\r\n\t\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]|\p{Cf}/gu, "")
+    .trim();
   async function isProtectedTarget(roomId, userId) {
     if (userId === selfId || protectedSet.has(userId)) return true;
     try {
@@ -1160,19 +1228,21 @@ export function createMouth({
     try {
       const enc = encodeURIComponent;
       const [create, powerLevels] = await Promise.all([
-        matrix("GET", `/rooms/${enc(roomId)}/state/m.room.create`, undefined, API, AbortSignal.timeout(sendTimeoutMs)),
+        matrix("GET", `/rooms/${enc(roomId)}/state/m.room.create/?format=event`, undefined, API, AbortSignal.timeout(sendTimeoutMs)),
         matrix("GET", `/rooms/${enc(roomId)}/state/m.room.power_levels`, undefined, API, AbortSignal.timeout(sendTimeoutMs)),
       ]);
-      const createContent = create && typeof create === "object" && !Array.isArray(create)
-        ? (create.content && typeof create.content === "object" && !Array.isArray(create.content) ? create.content : create)
-        : null;
+      const hasEventContent = create && typeof create === "object" && !Array.isArray(create)
+        && create.content && typeof create.content === "object" && !Array.isArray(create.content);
+      if (!hasEventContent) return true;
+      const createContent = create.content;
+      if (!docs.isMatrixId("@", createContent.creator) && !docs.isMatrixId("@", create.sender)) return true;
       const pl = powerLevels && typeof powerLevels === "object" && !Array.isArray(powerLevels)
         ? (powerLevels.content && typeof powerLevels.content === "object" && !Array.isArray(powerLevels.content) ? powerLevels.content : powerLevels)
         : null;
-      if (!createContent || !pl) return true;
+      if (!pl) return true;
       if (createContent.creator === userId) return true;
       if (Array.isArray(createContent.additional_creators) && createContent.additional_creators.includes(userId)) return true;
-      if (typeof create?.sender === "string" && create.sender === userId) return true;
+      if (create.sender === userId) return true;
       const level = pl.users?.[userId] ?? pl.users_default ?? 0;
       if (typeof level !== "number" || !Number.isFinite(level) || level >= 50) return true;
       return false;
@@ -1182,7 +1252,7 @@ export function createMouth({
   }
   async function postModAudit(requestId, body) {
     if (!auditRoomId) {
-      if (auditRoom) say(`mod audit skipped: ${auditRoom} not resolved`);
+      say(auditRoom ? `mod audit skipped: ${auditRoom} not resolved` : "mod audit skipped: auditRoom not configured");
       return null;
     }
     try {
@@ -1220,8 +1290,8 @@ export function createMouth({
           if (error.status === 403) return refuse("Forbidden");
           throw error;
         }
-        if (!event || typeof event !== "object" || (event.room_id !== undefined && event.room_id !== roomId)) return refuse("EventNotFound");
-        if (event.unsigned?.redacted_because !== undefined) return refuse("AlreadyRedacted");
+        if (!event || typeof event !== "object" || event.room_id !== roomId) return refuse("EventNotFound");
+        if (event.unsigned?.redacted_because !== undefined) return { requestId, outcome: "AlreadyRedacted", roomId, eventId, auditEventId: null };
         if (event.state_key !== undefined || !MOD_EVENT_TYPES.has(event.type)) return refuse("ProtectedEvent");
         if (!docs.isMatrixId("@", event.sender) || await isProtectedTarget(roomId, event.sender)) return refuse("ProtectedUser");
         let res;
@@ -1233,7 +1303,7 @@ export function createMouth({
         }
         incrementModCount();
         const redactionId = typeof res?.event_id === "string" ? res.event_id : "";
-        const body = `[mod] redact in ${alias} event=${eventId} author=${event.sender} redaction=${redactionId} reason=${JSON.stringify(cleanReason)}`;
+        const body = `[mod] redact in ${alias} event=${eventId} author=${event.sender} redaction=${redactionId} reason=${JSON.stringify(sanitizeAuditReason(cleanReason))}`;
         const auditEventId = await postModAudit(requestId, body);
         return { requestId, outcome: "Redacted", roomId, eventId, auditEventId };
       });
@@ -1277,7 +1347,7 @@ export function createMouth({
           throw error;
         }
         incrementModCount();
-        const body = `[mod] kick ${userId} in ${alias} reason=${JSON.stringify(cleanReason)}`;
+        const body = `[mod] kick ${userId} in ${alias} reason=${JSON.stringify(sanitizeAuditReason(cleanReason))}`;
         const auditEventId = await postModAudit(requestId, body);
         return { requestId, outcome: "Kicked", roomId, auditEventId };
       });
