@@ -6,6 +6,7 @@ using Bifrost.Web.Configuration;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
 using Bifrost.Web.Features.ConceptVotes;
+using Bifrost.Web.Features.Cosmetics;
 using Bifrost.Web.Features.Desk;
 using Bifrost.Web.Features.GitHub;
 using Bifrost.Web.Features.Heimdall;
@@ -83,6 +84,14 @@ builder.Services
     .AddOptions<InternalChatOptions>()
     .BindConfiguration(InternalChatOptions.SectionName)
     .PostConfigure(options => _ = options.ResolveToken());
+
+builder.Services
+    .AddOptions<CosmeticIssuerOptions>()
+    .BindConfiguration(CosmeticIssuerOptions.SectionName);
+
+builder.Services
+    .AddOptions<ItchOptions>()
+    .BindConfiguration(ItchOptions.SectionName);
 
 builder.Services.AddAntiforgery(options =>
 {
@@ -162,6 +171,13 @@ builder.Services.AddHttpClient(HeimdallTokenVerifier.ClientName, (serviceProvide
 builder.Services.AddHttpClient<StripeCheckoutService>(client =>
 {
     client.BaseAddress = new Uri("https://api.stripe.com/");
+});
+builder.Services.AddSingleton<CosmeticKeyMaterial>();
+builder.Services.AddScoped<CultCoinLedgerService>();
+builder.Services.AddScoped<CosmeticTokenService>();
+builder.Services.AddHttpClient<ItchPurchaseClaimService>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(15);
 });
 
 var dataProtectionBuilder = builder.Services
@@ -323,6 +339,7 @@ app.MapGet("/readyz", async (ReadinessService readinessService, CancellationToke
 
 app.MapConceptTallyExport();
 app.MapConceptRankedExport();
+app.MapCosmetics();
 
 if (oidcOptions is not null)
 {
