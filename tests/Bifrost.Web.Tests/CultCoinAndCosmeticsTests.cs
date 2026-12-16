@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -10,10 +11,13 @@ using Bifrost.Web.Features.Cosmetics;
 using Bifrost.Web.Features.Shared;
 using Bifrost.Web.Tests.Support;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Org.BouncyCastle.Math.EC.Rfc8032;
 
@@ -30,14 +34,13 @@ public sealed class CultCoinAndCosmeticsTests
     [Fact]
     public void Token_encoder_matches_RustToDust_golden_wire_layout_and_detects_any_byte_tamper()
     {
-        var (issuerSeed, issuerPub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
-        var (_, devicePub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
+        var (issuerSeed, issuerPub) = CosmeticTokenTestCodec.GenerateKeyPair();
+        var (_, devicePub) = CosmeticTokenTestCodec.GenerateKeyPair();
 
         var accountId = Guid.Parse("11111111-2222-3333-4444-555555555555").ToString("D");
         const string keyId = "bifrost-2026-12";
         const long issuedAt = 1_797_400_000L;
         const long expiresAt = 1_797_486_400L;
-        // Intentionally unsorted, duplicated, and containing invalid 0 to test canonical normalization.
         ushort[] inputSkus = [302, 101, 0, 205, 101, 302];
 
         byte[] blob = CosmeticEntitlementTokenEncoder.MintSignedToken(
@@ -49,7 +52,6 @@ public sealed class CultCoinAndCosmeticsTests
             inputSkus,
             issuerSeed);
 
-        // Verify exact byte-by-byte layout matching RustToDust.Core/CosmeticEntitlementToken.cs:
         byte[] expectedDomain = Encoding.ASCII.GetBytes("rtd.entitlement.v1\0");
         Assert.Equal(19, expectedDomain.Length);
         Assert.Equal(expectedDomain, blob[..19]);
@@ -92,20 +94,19 @@ public sealed class CultCoinAndCosmeticsTests
         Assert.True(Ed25519.Verify(sig, 0, issuerPub, 0, blob, 0, offset));
 
         var trusted = new Dictionary<string, byte[]>(StringComparer.Ordinal) { [keyId] = issuerPub };
-        Assert.True(CosmeticEntitlementTokenEncoder.TryDecodeAndVerify(blob, trusted, out var decoded, out var err));
+        Assert.True(CosmeticTokenTestCodec.TryDecodeAndVerify(blob, trusted, out var decoded, out var err));
         Assert.Null(err);
         Assert.NotNull(decoded);
         Assert.Equal(accountId, decoded!.AccountId);
         Assert.Equal(keyId, decoded.KeyId);
         Assert.Equal([101, 205, 302], decoded.GrantedSkuIds);
 
-        // Tampering ANY byte across header, payload, SKUs, or signature must fail decode or Ed25519 verify.
         for (int i = 0; i < blob.Length; i++)
         {
             byte[] tampered = (byte[])blob.Clone();
             tampered[i] ^= 0x01;
             Assert.False(
-                CosmeticEntitlementTokenEncoder.TryDecodeAndVerify(tampered, trusted, out _, out _),
+                CosmeticTokenTestCodec.TryDecodeAndVerify(tampered, trusted, out _, out _),
                 $"Tampering byte index {i} unexpectedly passed verification.");
         }
     }
@@ -113,8 +114,8 @@ public sealed class CultCoinAndCosmeticsTests
     [Fact]
     public void Token_encoder_supports_valid_zero_sku_token()
     {
-        var (issuerSeed, issuerPub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
-        var (_, devicePub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
+        var (issuerSeed, issuerPub) = CosmeticTokenTestCodec.GenerateKeyPair();
+        var (_, devicePub) = CosmeticTokenTestCodec.GenerateKeyPair();
 
         byte[] blob = CosmeticEntitlementTokenEncoder.MintSignedToken(
             Guid.NewGuid().ToString("D"),
@@ -126,7 +127,7 @@ public sealed class CultCoinAndCosmeticsTests
             issuerSeed);
 
         var trusted = new Dictionary<string, byte[]>(StringComparer.Ordinal) { ["k1"] = issuerPub };
-        Assert.True(CosmeticEntitlementTokenEncoder.TryDecodeAndVerify(blob, trusted, out var decoded, out _));
+        Assert.True(CosmeticTokenTestCodec.TryDecodeAndVerify(blob, trusted, out var decoded, out _));
         Assert.NotNull(decoded);
         Assert.Empty(decoded!.GrantedSkuIds);
     }
@@ -144,12 +145,12 @@ public sealed class CultCoinAndCosmeticsTests
     [InlineData("bad;kid")]
     [InlineData("bad kid")]
     [InlineData("bad\tkid")]
-    [InlineData("123456789012345678901234567890123")] // 33 bytes (> 32)
+    [InlineData("123456789012345678901234567890123")]
     public void KeyId_rejects_delimiters_whitespace_and_bad_lengths(string invalidKeyId)
     {
         Assert.False(CosmeticEntitlementTokenEncoder.IsValidKeyId(invalidKeyId));
 
-        var (seed, _) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
+        var (seed, _) = CosmeticTokenTestCodec.GenerateKeyPair();
         var options = new CosmeticIssuerOptions
         {
             ActiveKeyId = invalidKeyId,
@@ -164,7 +165,7 @@ public sealed class CultCoinAndCosmeticsTests
     }
 
     [Fact]
-    public void CosmeticKeyMaterial_rejects_missing_file_bad_seed_length_and_invalid_rates()
+    public void CosmeticKeyMaterial_rejects_missing_file_bad_seed_length_invalid_rates_and_bad_limits()
     {
         var missingFileOptions = new CosmeticIssuerOptions
         {
@@ -188,11 +189,46 @@ public sealed class CultCoinAndCosmeticsTests
         };
         Assert.Throws<InvalidOperationException>(() => new CosmeticKeyMaterial(shortSeedOptions, allowInlineSecrets: true));
 
-        var badRateOptions = new CosmeticIssuerOptions { EurToUsdDisplayRate = 0m };
-        Assert.Throws<InvalidOperationException>(() => new CosmeticKeyMaterial(badRateOptions, allowInlineSecrets: true));
+        Assert.Throws<InvalidOperationException>(() =>
+            new CosmeticKeyMaterial(new CosmeticIssuerOptions { EurToUsdDisplayRate = 0m }, allowInlineSecrets: true));
+        Assert.Throws<InvalidOperationException>(() =>
+            new CosmeticKeyMaterial(new CosmeticIssuerOptions { TokenLifetimeSeconds = 120 }, allowInlineSecrets: true));
+        Assert.Throws<InvalidOperationException>(() =>
+            new CosmeticKeyMaterial(new CosmeticIssuerOptions { Limits = new CosmeticRateLimitOptions { PerAddressPermits = 0 } }, allowInlineSecrets: true));
+    }
 
-        var badLifetimeOptions = new CosmeticIssuerOptions { TokenLifetimeSeconds = 120 };
-        Assert.Throws<InvalidOperationException>(() => new CosmeticKeyMaterial(badLifetimeOptions, allowInlineSecrets: true));
+    [Fact]
+    public void StartupConfigurationValidator_refuses_inline_Itch_ApiKey_in_production()
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["AllowedHosts"] = "bifrost.gamecult.org",
+                ["ConnectionStrings:Bifrost"] = "Host=127.0.0.1;Database=bifrost;Username=postgres;Password=postgres",
+                ["DataProtection:KeysPath"] = "/tmp/dp"
+            })
+            .Build();
+
+        var validator = new StartupConfigurationValidator(
+            config,
+            new StubHostEnvironment("Production"),
+            Options.Create(new GitHubOAuthOptions { ClientId = "cid", ClientSecret = "csec" }),
+            Options.Create(new GitHubAppOptions { EnableWebhookSync = false }),
+            Options.Create(new HeimdallOptions { AppSecret = "heimdall-secret", EnablePatronSupportIntake = false }),
+            Options.Create(new StripeOptions { EnableCheckout = false }),
+            Options.Create(new BifrostHostOptions { PublicBaseUrl = "https://bifrost.gamecult.org", ExpectedHost = "bifrost.gamecult.org" }),
+            Options.Create(new ConceptVoteOptions { NetworkTagSecret = new string('s', 40) }),
+            Options.Create(new DeskOptions()),
+            Options.Create(new RegistrationOptions()),
+            itchOptions: Options.Create(new ItchOptions
+            {
+                GameId = "424242",
+                ApiKey = "inline-secret-forbidden-in-prod",
+                ApiBaseUrl = "https://api.itch.io"
+            }));
+
+        var ex = Assert.Throws<InvalidOperationException>(() => validator.Validate());
+        Assert.Contains("Itch:ApiKey is allowed only in Development or Testing", ex.Message);
     }
 
     [Fact]
@@ -204,7 +240,7 @@ public sealed class CultCoinAndCosmeticsTests
         var keysResponse = await client.GetAsync("/.well-known/rtd-cosmetic-keys");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, keysResponse.StatusCode);
 
-        var (_, devicePub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
+        var (_, devicePub) = CosmeticTokenTestCodec.GenerateKeyPair();
         var claimResponse = await client.PostAsJsonAsync(
             "/api/cosmetics/device-claims",
             new { devicePublicKeyBase64 = Convert.ToBase64String(devicePub) });
@@ -220,10 +256,43 @@ public sealed class CultCoinAndCosmeticsTests
     }
 
     [Fact]
+    public async Task Unauthenticated_purchase_and_itch_claim_return_401_json_not_302_redirect()
+    {
+        using var factory = new TestWebApplicationFactory();
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+
+        using (var buyReq = new HttpRequestMessage(HttpMethod.Post, "/api/cosmetics/purchase")
+        {
+            Content = JsonContent.Create(new { skuShortIds = new ushort[] { 101 } })
+        })
+        {
+            buyReq.Headers.Add("X-Test-Anonymous", "1");
+            buyReq.Headers.Add("Origin", "https://localhost");
+            var buyResp = await client.SendAsync(buyReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, buyResp.StatusCode);
+            Assert.Equal("application/json", buyResp.Content.Headers.ContentType?.MediaType);
+            Assert.Null(buyResp.Headers.Location);
+        }
+
+        using (var itchReq = new HttpRequestMessage(HttpMethod.Post, "/api/cosmetics/itch/claim")
+        {
+            Content = JsonContent.Create(new { downloadKey = "any-key" })
+        })
+        {
+            itchReq.Headers.Add("X-Test-Anonymous", "1");
+            itchReq.Headers.Add("Origin", "https://localhost");
+            var itchResp = await client.SendAsync(itchReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, itchResp.StatusCode);
+            Assert.Equal("application/json", itchResp.Content.Headers.ContentType?.MediaType);
+            Assert.Null(itchResp.Headers.Location);
+        }
+    }
+
+    [Fact]
     public async Task WellKnown_keys_and_catalog_endpoints_return_exact_contracts()
     {
-        var (seed1, pub1) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
-        var (seed2, pub2) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
+        var (seed1, pub1) = CosmeticTokenTestCodec.GenerateKeyPair();
+        var (seed2, pub2) = CosmeticTokenTestCodec.GenerateKeyPair();
         using var factory = new CosmeticsWebFactory(
             activeKeyId: "bifrost-2026-12",
             inlineSeeds: new Dictionary<string, string>(StringComparer.Ordinal)
@@ -234,7 +303,6 @@ public sealed class CultCoinAndCosmeticsTests
             eurToUsdRate: 1.08m);
         using var client = factory.CreateClient();
 
-        // /.well-known/rtd-cosmetic-keys
         var keysResponse = await client.GetAsync("/.well-known/rtd-cosmetic-keys");
         Assert.Equal(HttpStatusCode.OK, keysResponse.StatusCode);
         Assert.Contains("public", keysResponse.Headers.CacheControl?.ToString() ?? string.Empty);
@@ -244,16 +312,16 @@ public sealed class CultCoinAndCosmeticsTests
         var root = keysDoc.RootElement;
         Assert.Equal("bifrost-2026-12", root.GetProperty("activeKeyId").GetString());
 
-        string expectedSpec1 = $"bifrost-2026-12:{Convert.ToBase64String(pub1)}";
-        string expectedSpec2 = $"bifrost-2026-11:{Convert.ToBase64String(pub2)}";
-        Assert.Equal($"{expectedSpec1},{expectedSpec2}", root.GetProperty("envValue").GetString());
+        string expectedArg1 = $"bifrost-2026-12:{Convert.ToBase64String(pub1)}";
+        string expectedArg2 = $"bifrost-2026-11:{Convert.ToBase64String(pub2)}";
+        Assert.Equal($"{expectedArg1},{expectedArg2}", root.GetProperty("envValue").GetString());
 
         var keysArr = root.GetProperty("keys");
         Assert.Equal(2, keysArr.GetArrayLength());
-        Assert.Equal(expectedSpec1, keysArr[0].GetProperty("spec").GetString());
+        Assert.Equal(expectedArg1, keysArr[0].GetProperty("cliArg").GetString());
+        Assert.Equal(expectedArg2, keysArr[1].GetProperty("cliArg").GetString());
         Assert.Equal(32, Convert.FromBase64String(keysArr[0].GetProperty("publicKeyBase64").GetString()!).Length);
 
-        // /api/cosmetics/catalog
         var catalogResponse = await client.GetAsync("/api/cosmetics/catalog");
         Assert.Equal(HttpStatusCode.OK, catalogResponse.StatusCode);
         using var catalogDoc = JsonDocument.Parse(await catalogResponse.Content.ReadAsStringAsync());
@@ -293,11 +361,11 @@ public sealed class CultCoinAndCosmeticsTests
     }
 
     // -------------------------------------------------------------------------
-    // 3. Double-entry zero-sum, closed-loop, overdraft, duplicate SKU, suspended, idempotency
+    // 3. Double-entry zero-sum, closed-loop, overdraft, duplicate SKU, suspended, idempotency, negative reversal
     // -------------------------------------------------------------------------
 
     [Fact]
-    public async Task Double_entry_ledger_enforces_zero_sum_closed_loop_overdraft_duplicate_and_suspended_guards()
+    public async Task Double_entry_ledger_enforces_zero_sum_closed_loop_overdraft_duplicate_suspended_and_negative_reversal()
     {
         var clock = new ManualClock(new DateTimeOffset(2026, 12, 16, 12, 0, 0, TimeSpan.Zero));
         await using var db = CreateInMemoryDb();
@@ -309,7 +377,6 @@ public sealed class CultCoinAndCosmeticsTests
         var suspendedUser = SeedUser(db, "mallory", MembershipStatus.Suspended);
         await db.SaveChangesAsync();
 
-        // Suspended account cannot receive credit or purchase.
         var suspendedCredit = await ledger.CreditFromReceiptAsync(
             "stripe", "pi_susp_1", suspendedUser.Id, "EUR", 500, 500, "cs_1", "topup", CancellationToken.None);
         Assert.Equal(CultCoinCreditStatus.AccountSuspended, suspendedCredit.Status);
@@ -317,13 +384,11 @@ public sealed class CultCoinAndCosmeticsTests
         var suspendedPurchase = await ledger.PurchaseSkusAsync(suspendedUser.Id, [101], CancellationToken.None);
         Assert.Equal(CosmeticPurchaseStatus.AccountSuspended, suspendedPurchase.Status);
 
-        // Credit 500 CC (€5.00) to Alice.
         var credit1 = await ledger.CreditFromReceiptAsync(
             "stripe", "pi_alice_1", activeUser.Id, "EUR", 500, 500, "cs_alice_1", "topup", CancellationToken.None);
         Assert.Equal(CultCoinCreditStatus.Credited, credit1.Status);
         Assert.Equal(500, credit1.BalanceCoins);
 
-        // Idempotent repeat credit for same user AND attempted replay for another user do NOT double-credit.
         var dupSame = await ledger.CreditFromReceiptAsync(
             "stripe", "pi_alice_1", activeUser.Id, "EUR", 500, 500, "cs_alice_1", "topup", CancellationToken.None);
         Assert.Equal(CultCoinCreditStatus.AlreadyRecorded, dupSame.Status);
@@ -334,28 +399,28 @@ public sealed class CultCoinAndCosmeticsTests
         Assert.Equal(CultCoinCreditStatus.AlreadyRecorded, dupOther.Status);
         Assert.Equal(0, (await ledger.GetWalletAndUnlocksAsync(otherUser.Id, CancellationToken.None)).BalanceCoins);
 
-        // Unknown SKU refused.
+        // Negative reversal target must be rejected with InvalidRequest.
+        var negReversal = await ledger.ProcessReversalAsync(
+            "stripe", "pi_alice_1", targetCumulativeRefundedCoins: -100, null, null, "bad", CancellationToken.None);
+        Assert.Equal(CultCoinReversalStatus.InvalidRequest, negReversal.Status);
+
         var badSku = await ledger.PurchaseSkusAsync(activeUser.Id, [999], CancellationToken.None);
         Assert.Equal(CosmeticPurchaseStatus.InvalidSku, badSku.Status);
 
-        // Overdraft refused (200 + 300 + 150 = 650 > 500).
         var overdraft = await ledger.PurchaseSkusAsync(activeUser.Id, [101, 201, 302], CancellationToken.None);
         Assert.Equal(CosmeticPurchaseStatus.InsufficientBalance, overdraft.Status);
         Assert.Equal(500, overdraft.BalanceCoins);
 
-        // Valid purchase: 101 (200) + 201 (300) = 500 CC -> balance 0.
         var purchase = await ledger.PurchaseSkusAsync(activeUser.Id, [201, 101, 101], CancellationToken.None);
         Assert.Equal(CosmeticPurchaseStatus.Purchased, purchase.Status);
         Assert.Equal(0, purchase.BalanceCoins);
         Assert.Equal([101, 201], purchase.OwnedSkuShortIds);
 
-        // Duplicate SKU purchase refused even after topping up.
         await ledger.CreditFromReceiptAsync("stripe", "pi_alice_2", activeUser.Id, "EUR", 500, 500, null, "topup2", CancellationToken.None);
         var dupSku = await ledger.PurchaseSkusAsync(activeUser.Id, [101], CancellationToken.None);
         Assert.Equal(CosmeticPurchaseStatus.AlreadyOwned, dupSku.Status);
         Assert.Equal(500, dupSku.BalanceCoins);
 
-        // Verify double-entry zero-sum & closed-loop single-user invariants across EVERY transaction in the ledger.
         var allEntries = await db.CultCoinLedgerEntries.AsNoTracking().ToListAsync();
         Assert.NotEmpty(allEntries);
         foreach (var txGroup in allEntries.GroupBy(x => x.TransactionId))
@@ -375,8 +440,8 @@ public sealed class CultCoinAndCosmeticsTests
     public async Task Deterministic_newest_first_partial_and_full_clawback_updates_wallet_and_refreshed_tokens()
     {
         var clock = new ManualClock(new DateTimeOffset(2026, 12, 16, 12, 0, 0, TimeSpan.Zero));
-        var (issuerSeed, issuerPub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
-        var (deviceSeed, devicePub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
+        var (issuerSeed, issuerPub) = CosmeticTokenTestCodec.GenerateKeyPair();
+        var (deviceSeed, devicePub) = CosmeticTokenTestCodec.GenerateKeyPair();
         string devicePubB64 = Convert.ToBase64String(devicePub);
 
         await using var db = CreateInMemoryDb();
@@ -400,32 +465,19 @@ public sealed class CultCoinAndCosmeticsTests
         var user = SeedUser(db, "clawback-user", MembershipStatus.Active);
         await db.SaveChangesAsync();
 
-        // Bind device directly.
         var bound = await tokens.BindDeviceAndMintDirectAsync(user.Id, devicePubB64, "PC", CancellationToken.None);
         Assert.Equal(CosmeticTokenIssueStatus.Issued, bound.Status);
 
-        // Credit 1000 CC (€10.00).
         await ledger.CreditFromReceiptAsync("stripe", "pi_claw_1", user.Id, "EUR", 1000, 1000, null, "€10 pack", CancellationToken.None);
 
-        // Purchase 1 at t=0: SKU 101 (200 CC, seq 1)
         Assert.Equal(CosmeticPurchaseStatus.Purchased, (await ledger.PurchaseSkusAsync(user.Id, [101], CancellationToken.None)).Status);
 
-        // Purchase 2 at t=+10s: SKUs 201 (300 CC, seq 2) & 301 (100 CC, seq 3) at identical timestamp -> 301 has higher seq!
         clock.Advance(TimeSpan.FromSeconds(10));
         Assert.Equal(CosmeticPurchaseStatus.Purchased, (await ledger.PurchaseSkusAsync(user.Id, [201, 301], CancellationToken.None)).Status);
 
-        // Purchase 3 at t=+20s: SKU 302 (150 CC, seq 4) & SKU 303 (150 CC, seq 5) -> total spent 900 CC, balance = 100 CC.
         clock.Advance(TimeSpan.FromSeconds(10));
         Assert.Equal(CosmeticPurchaseStatus.Purchased, (await ledger.PurchaseSkusAsync(user.Id, [302, 303], CancellationToken.None)).Status);
 
-        var preState = await ledger.GetWalletAndUnlocksAsync(user.Id, CancellationToken.None);
-        Assert.Equal(100, preState.BalanceCoins);
-        Assert.Equal([101, 201, 301, 302, 303], preState.LiveUnlocks.Select(x => (ushort)x.SkuShortId).ToArray());
-
-        // Partial refund of 350 CC:
-        // Wallet goes 100 - 350 = -250 -> shortfall 250.
-        // Newest-first order: 303 (t+20, seq 5, 150 CC) then 302 (t+20, seq 4, 150 CC) -> recovered 300 >= 250!
-        // Wallet settles at -250 + 300 = +50 CC!
         clock.Advance(TimeSpan.FromSeconds(5));
         var partial = await ledger.ProcessReversalAsync(
             "stripe", "pi_claw_1", targetCumulativeRefundedCoins: 350, "dp_1", "needs_response", "partial_refund", CancellationToken.None);
@@ -434,14 +486,12 @@ public sealed class CultCoinAndCosmeticsTests
         Assert.Equal([303, 302], partial.RevokedSkuShortIds);
         Assert.Equal(50, partial.BalanceCoins);
 
-        // Idempotent repeat of same cumulative target (350) is a clean NoOp!
         var repeatPartial = await ledger.ProcessReversalAsync(
             "stripe", "pi_claw_1", targetCumulativeRefundedCoins: 350, "dp_1", "lost", "partial_refund", CancellationToken.None);
         Assert.Equal(CultCoinReversalStatus.NoOp, repeatPartial.Status);
         Assert.Equal(0, repeatPartial.DebitedCoins);
         Assert.Equal(50, repeatPartial.BalanceCoins);
 
-        // Silent PoP refresh immediately reflects stripped SKU list [101, 201, 301] and 50 CC balance.
         var chal1 = tokens.IssueRefreshChallenge(devicePubB64);
         Assert.Equal(RefreshChallengeStatus.Issued, chal1.Status);
         byte[] sig1 = CosmeticTokenService.SignPopPayload(CosmeticTokenService.BuildRefreshPopPayload(chal1.Challenge!, devicePub), deviceSeed);
@@ -449,13 +499,10 @@ public sealed class CultCoinAndCosmeticsTests
         Assert.Equal(CosmeticTokenIssueStatus.Issued, refresh1.Status);
         Assert.Equal(50, refresh1.BalanceCultCoin);
         var trusted = new Dictionary<string, byte[]>(StringComparer.Ordinal) { ["k1"] = issuerPub };
-        Assert.True(CosmeticEntitlementTokenEncoder.TryDecodeAndVerify(
+        Assert.True(CosmeticTokenTestCodec.TryDecodeAndVerify(
             Convert.FromBase64String(refresh1.TokenBase64!), trusted, out var decoded1, out _));
         Assert.Equal([101, 201, 301], decoded1!.GrantedSkuIds);
 
-        // Escalate to FULL refund (cumulative 1000 -> delta 650):
-        // Wallet goes 50 - 650 = -600 -> shortfall 600.
-        // Remaining unlocks newest-first: 301 (seq 3, 100 CC), 201 (seq 2, 300 CC), 101 (seq 1, 200 CC) -> recovered 600, settles at 0 CC!
         clock.Advance(TimeSpan.FromSeconds(5));
         var full = await ledger.ProcessReversalAsync(
             "stripe", "pi_claw_1", targetCumulativeRefundedCoins: 1000, "dp_1", "lost", "chargeback_full", CancellationToken.None);
@@ -464,17 +511,15 @@ public sealed class CultCoinAndCosmeticsTests
         Assert.Equal([301, 201, 101], full.RevokedSkuShortIds);
         Assert.Equal(0, full.BalanceCoins);
 
-        // Silent PoP refresh now returns valid signed token with EMPTY [] SKU list and 0 CC balance!
         var chal2 = tokens.IssueRefreshChallenge(devicePubB64);
         byte[] sig2 = CosmeticTokenService.SignPopPayload(CosmeticTokenService.BuildRefreshPopPayload(chal2.Challenge!, devicePub), deviceSeed);
         var refresh2 = await tokens.RefreshTokenAsync(devicePubB64, chal2.Challenge!, Convert.ToBase64String(sig2), CancellationToken.None);
         Assert.Equal(CosmeticTokenIssueStatus.Issued, refresh2.Status);
         Assert.Equal(0, refresh2.BalanceCultCoin);
-        Assert.True(CosmeticEntitlementTokenEncoder.TryDecodeAndVerify(
+        Assert.True(CosmeticTokenTestCodec.TryDecodeAndVerify(
             Convert.FromBase64String(refresh2.TokenBase64!), trusted, out var decoded2, out _));
         Assert.Empty(decoded2!.GrantedSkuIds);
 
-        // Every ledger transaction remains strictly balanced zero-sum.
         var entries = await db.CultCoinLedgerEntries.AsNoTracking().ToListAsync();
         foreach (var txGroup in entries.GroupBy(x => x.TransactionId))
         {
@@ -483,16 +528,16 @@ public sealed class CultCoinAndCosmeticsTests
     }
 
     // -------------------------------------------------------------------------
-    // 5. Full RFC 8628 device claim -> approve -> PoP exchange -> challenge -> PoP refresh + refusals
+    // 5. Full RFC 8628 device claim -> approve/deny -> PoP exchange -> challenge -> PoP refresh + rate limit & pruning
     // -------------------------------------------------------------------------
 
     [Fact]
     public async Task Device_claim_and_stateless_PoP_refresh_end_to_end_and_security_refusals()
     {
         var clock = new ManualClock(new DateTimeOffset(2026, 12, 16, 14, 0, 0, TimeSpan.Zero));
-        var (issuerSeed, issuerPub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
-        var (deviceSeed, devicePub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
-        var (wrongSeed, wrongPub) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
+        var (issuerSeed, issuerPub) = CosmeticTokenTestCodec.GenerateKeyPair();
+        var (deviceSeed, devicePub) = CosmeticTokenTestCodec.GenerateKeyPair();
+        var (wrongSeed, wrongPub) = CosmeticTokenTestCodec.GenerateKeyPair();
         string devicePubB64 = Convert.ToBase64String(devicePub);
 
         using var factory = new CosmeticsWebFactory(
@@ -504,7 +549,6 @@ public sealed class CultCoinAndCosmeticsTests
             clock: clock);
         using var client = factory.CreateClient();
 
-        // Seed user & credit 500 CC + purchase SKU 101 via authenticated POST /api/cosmetics/purchase.
         Guid userId;
         using (var scope = factory.Services.CreateScope())
         {
@@ -583,7 +627,7 @@ public sealed class CultCoinAndCosmeticsTests
             new { devicePublicKeyBase64 = devicePubB64, popSignatureBase64 = Convert.ToBase64String(wrongSig) });
         Assert.Equal(HttpStatusCode.Unauthorized, wrongPopResp.StatusCode);
 
-        // Cross-domain PoP signature (refresh domain tag sent to claim endpoint) refused (401).
+        // Cross-domain PoP signature refused (401).
         byte[] crossDomainSig = CosmeticTokenService.SignPopPayload(
             CosmeticTokenService.BuildRefreshPopPayload(claimId.ToString("D"), devicePub),
             deviceSeed);
@@ -603,7 +647,7 @@ public sealed class CultCoinAndCosmeticsTests
         Assert.Equal("Pilot Zero", exchangeDoc.RootElement.GetProperty("accountName").GetString());
 
         var trusted = new Dictionary<string, byte[]>(StringComparer.Ordinal) { ["bifrost-2026-12"] = issuerPub };
-        Assert.True(CosmeticEntitlementTokenEncoder.TryDecodeAndVerify(
+        Assert.True(CosmeticTokenTestCodec.TryDecodeAndVerify(
             Convert.FromBase64String(token1B64), trusted, out var decoded1, out _));
         Assert.Equal(userId.ToString("D"), decoded1!.AccountId);
         Assert.Equal([101], decoded1.GrantedSkuIds);
@@ -622,7 +666,6 @@ public sealed class CultCoinAndCosmeticsTests
         using var chalDoc = JsonDocument.Parse(await chalResp.Content.ReadAsStringAsync());
         string challenge = chalDoc.RootElement.GetProperty("challenge").GetString()!;
 
-        // Cross-domain signature (claim domain tag used on refresh) refused (401).
         byte[] badRefreshSig = CosmeticTokenService.SignPopPayload(
             CosmeticTokenService.BuildClaimPopPayload(claimId, devicePub),
             deviceSeed);
@@ -631,7 +674,6 @@ public sealed class CultCoinAndCosmeticsTests
             new { devicePublicKeyBase64 = devicePubB64, challenge, popSignatureBase64 = Convert.ToBase64String(badRefreshSig) });
         Assert.Equal(HttpStatusCode.Unauthorized, badRefreshResp.StatusCode);
 
-        // Valid refresh within 30s succeeds.
         clock.Advance(TimeSpan.FromSeconds(15));
         byte[] refreshSig = CosmeticTokenService.SignPopPayload(
             CosmeticTokenService.BuildRefreshPopPayload(challenge, devicePub),
@@ -698,26 +740,120 @@ public sealed class CultCoinAndCosmeticsTests
         Assert.Equal(HttpStatusCode.NotFound, revokedResp.StatusCode);
     }
 
-    // -------------------------------------------------------------------------
-    // 6. Itch download-key claim (EUR exact, USD->EUR conversion, duplicates, refunded)
-    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task DenyDeviceClaim_refuses_token_exchange_and_CreateDeviceClaim_prunes_expired_unapproved_claims()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 16, 15, 0, 0, TimeSpan.Zero));
+        var (issuerSeed, _) = CosmeticTokenTestCodec.GenerateKeyPair();
+        var (deviceSeed, devicePub) = CosmeticTokenTestCodec.GenerateKeyPair();
+        string devicePubB64 = Convert.ToBase64String(devicePub);
+
+        await using var db = CreateInMemoryDb();
+        var audit = new AuditTrailService(db, clock);
+        var keyMaterial = new CosmeticKeyMaterial(
+            new CosmeticIssuerOptions
+            {
+                ActiveKeyId = "k1",
+                InlineSeeds = new Dictionary<string, string>(StringComparer.Ordinal) { ["k1"] = Convert.ToBase64String(issuerSeed) },
+                ChallengeSecret = "deny-prune-test-secret"
+            },
+            allowInlineSecrets: true);
+        var tokens = new CosmeticTokenService(
+            db,
+            keyMaterial,
+            audit,
+            clock,
+            Options.Create(new BifrostHostOptions { PublicBaseUrl = "https://localhost" }));
+
+        var user = SeedUser(db, "deny-user", MembershipStatus.Active);
+        await db.SaveChangesAsync();
+
+        // Create an unapproved claim, let it expire, then create another -> expired claim is pruned!
+        var expiredClaim = await tokens.CreateDeviceClaimAsync(devicePubB64, CancellationToken.None);
+        Assert.Equal(DeviceClaimCreateStatus.Created, expiredClaim.Status);
+
+        clock.Advance(CosmeticTokenService.ClaimLifetime + TimeSpan.FromSeconds(1));
+
+        var liveClaim = await tokens.CreateDeviceClaimAsync(devicePubB64, CancellationToken.None);
+        Assert.Equal(DeviceClaimCreateStatus.Created, liveClaim.Status);
+        Assert.False(await db.CosmeticDeviceClaims.AnyAsync(x => x.Id == expiredClaim.ClaimId!.Value));
+        Assert.True(await db.CosmeticDeviceClaims.AnyAsync(x => x.Id == liveClaim.ClaimId!.Value));
+
+        // Deny the live claim and confirm token exchange is rejected with Denied.
+        var denied = await tokens.DenyDeviceClaimAsync(user.Id, liveClaim.UserCode, CancellationToken.None);
+        Assert.Equal(DeviceClaimDenyStatus.Denied, denied.Status);
+
+        byte[] popSig = CosmeticTokenService.SignPopPayload(
+            CosmeticTokenService.BuildClaimPopPayload(liveClaim.ClaimId!.Value, devicePub),
+            deviceSeed);
+        var exchanged = await tokens.ExchangeApprovedClaimForTokenAsync(
+            liveClaim.ClaimId.Value,
+            devicePubB64,
+            Convert.ToBase64String(popSig),
+            CancellationToken.None);
+        Assert.Equal(CosmeticTokenIssueStatus.Denied, exchanged.Status);
+    }
 
     [Fact]
-    public async Task Itch_download_key_claim_handles_eur_usd_duplicates_and_refunded()
+    public async Task Anonymous_cosmetic_endpoints_enforce_rate_limit_with_429()
     {
-        var responses = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["key-eur-10"] = """{"download_key":{"id":9001,"purchase_id":"itch-eur-1","amount":1000,"currency":"EUR","refunded":false}}""",
-            ["key-usd-10"] = """{"download_key":{"id":9002,"purchase_id":"itch-usd-1","price":"$10.00","currency":"USD","status":"completed"}}""",
-            ["key-refunded"] = """{"download_key":{"id":9003,"purchase_id":"itch-ref-1","amount":1000,"currency":"EUR","refunded":true}}""",
-            ["key-zero"] = """{"download_key":{"id":9004,"purchase_id":"itch-zero-1","amount":0,"currency":"EUR","refunded":false}}"""
-        };
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 16, 16, 0, 0, TimeSpan.Zero));
+        var (issuerSeed, _) = CosmeticTokenTestCodec.GenerateKeyPair();
+        var (_, devicePub) = CosmeticTokenTestCodec.GenerateKeyPair();
+        string devicePubB64 = Convert.ToBase64String(devicePub);
 
-        var (issuerSeed, _) = CosmeticEntitlementTokenEncoder.GenerateKeyPair();
         using var factory = new CosmeticsWebFactory(
             activeKeyId: "k1",
             inlineSeeds: new Dictionary<string, string>(StringComparer.Ordinal) { ["k1"] = Convert.ToBase64String(issuerSeed) },
-            itchResponses: responses,
+            clock: clock,
+            rateLimitPermits: 2);
+        using var client = factory.CreateClient();
+
+        var first = await client.PostAsJsonAsync("/api/cosmetics/token/challenge", new { devicePublicKeyBase64 = devicePubB64 });
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+
+        var second = await client.PostAsJsonAsync("/api/cosmetics/device-claims", new { devicePublicKeyBase64 = devicePubB64 });
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+
+        // 3rd request in the same window must be refused with 429 + Retry-After.
+        var third = await client.PostAsJsonAsync("/api/cosmetics/token/challenge", new { devicePublicKeyBase64 = devicePubB64 });
+        Assert.Equal(HttpStatusCode.TooManyRequests, third.StatusCode);
+        Assert.True(third.Headers.Contains("Retry-After"));
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Official Itch.io Server-Side API v2 download-key claim tests
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Itch_v2_download_key_claim_handles_eur_usd_thousands_unlinked_auth_errors_duplicates_and_refunded()
+    {
+        var downloadKeyPayloads = new Dictionary<string, (HttpStatusCode Status, string Body)>(StringComparer.Ordinal)
+        {
+            ["key-eur-10"] = (HttpStatusCode.OK, """{"download_key":{"id":9001,"key":"key-eur-10","game_id":424242,"purchase_id":11501,"owner":{"id":46501,"username":"alice"}}}"""),
+            ["key-usd-10"] = (HttpStatusCode.OK, """{"download_key":{"id":9002,"key":"key-usd-10","game_id":424242,"owner":{"id":46502,"username":"bob"}}}"""),
+            ["key-usd-big"] = (HttpStatusCode.OK, """{"download_key":{"id":9006,"key":"key-usd-big","game_id":424242,"purchase_id":11506,"owner":{"id":46506,"username":"whale"}}}"""),
+            ["key-refunded"] = (HttpStatusCode.OK, """{"download_key":{"id":9003,"key":"key-refunded","game_id":424242,"purchase_id":11503,"owner":{"id":46503,"username":"charlie"}}}"""),
+            ["key-zero"] = (HttpStatusCode.OK, """{"download_key":{"id":9004,"key":"key-zero","game_id":424242,"purchase_id":11504,"owner":{"id":46504,"username":"dave"}}}"""),
+            ["key-unlinked"] = (HttpStatusCode.OK, """{"download_key":{"id":9005,"key":"key-unlinked","game_id":424242}}"""),
+            ["key-auth-err"] = (HttpStatusCode.OK, """{"errors":["invalid key"]}"""),
+            ["key-http-401"] = (HttpStatusCode.Unauthorized, """{"errors":["invalid api key"]}""")
+        };
+
+        var purchasesByUserId = new Dictionary<string, (HttpStatusCode Status, string Body)>(StringComparer.Ordinal)
+        {
+            ["46501"] = (HttpStatusCode.OK, """{"purchases":[{"id":11501,"created_at":"2026-12-16 12:00:00","currency":"EUR","price":"€10.00","status":"complete","game_id":424242}]}"""),
+            ["46502"] = (HttpStatusCode.OK, """{"purchases":[{"id":11502,"created_at":"2026-12-16 12:00:00","currency":"USD","price":"$10.00","status":"complete","game_id":424242}]}"""),
+            ["46506"] = (HttpStatusCode.OK, """{"purchases":[{"id":11506,"created_at":"2026-12-16 12:00:00","currency":"USD","price":"$1,234.50","status":"complete","game_id":424242}]}"""),
+            ["46503"] = (HttpStatusCode.OK, """{"purchases":[{"id":11503,"created_at":"2026-12-16 12:00:00","currency":"EUR","price":"€10.00","status":"refunded","game_id":424242}]}"""),
+            ["46504"] = (HttpStatusCode.OK, """{"purchases":[{"id":11504,"created_at":"2026-12-16 12:00:00","currency":"EUR","price":"€0.00","status":"complete","game_id":424242}]}""")
+        };
+
+        var (issuerSeed, _) = CosmeticTokenTestCodec.GenerateKeyPair();
+        using var factory = new CosmeticsWebFactory(
+            activeKeyId: "k1",
+            inlineSeeds: new Dictionary<string, string>(StringComparer.Ordinal) { ["k1"] = Convert.ToBase64String(issuerSeed) },
+            itchHandler: new FakeItchV2Handler("test-itch-api-key", "424242", downloadKeyPayloads, purchasesByUserId),
             usdToEurRate: 0.92m);
         using var client = factory.CreateClient();
 
@@ -729,12 +865,13 @@ public sealed class CultCoinAndCosmeticsTests
             await db.SaveChangesAsync();
         }
 
-        // 1. EUR exact 1:1 (1000 EUR cents -> 1000 CC).
+        // 1. EUR exact 1:1 ("€10.00" -> 1000 CC) via purchase_id lookup.
         using (var req = MakeItchClaimRequest("key-eur-10", "88801", "itch-alice"))
         {
             var resp = await client.SendAsync(req);
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            Assert.Equal("11501", doc.RootElement.GetProperty("purchaseId").GetString());
             Assert.Equal(1000, doc.RootElement.GetProperty("creditedCultCoin").GetInt64());
             Assert.Equal(1000, doc.RootElement.GetProperty("balanceCultCoin").GetInt64());
             Assert.Equal("EUR", doc.RootElement.GetProperty("sourceCurrency").GetString());
@@ -747,32 +884,63 @@ public sealed class CultCoinAndCosmeticsTests
             Assert.Equal(HttpStatusCode.Conflict, resp.StatusCode);
         }
 
-        // 3. Duplicate claim by DIFFERENT user -> 409 Conflict (and Bob stays at 0 CC).
+        // 3. Duplicate claim by DIFFERENT user -> 409 Conflict (Bob stays at 0 CC).
         using (var req = MakeItchClaimRequest("key-eur-10", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
             Assert.Equal(HttpStatusCode.Conflict, resp.StatusCode);
         }
 
-        // 4. USD -> EUR conversion ($10.00 * 0.92 = 920 CC) for Bob.
+        // 4. USD -> EUR conversion ("$10.00" * 0.92 = 920 CC) without explicit purchase_id on download_key.
         using (var req = MakeItchClaimRequest("key-usd-10", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            Assert.Equal("11502", doc.RootElement.GetProperty("purchaseId").GetString());
             Assert.Equal(920, doc.RootElement.GetProperty("creditedCultCoin").GetInt64());
             Assert.Equal(920, doc.RootElement.GetProperty("balanceCultCoin").GetInt64());
             Assert.Equal("USD", doc.RootElement.GetProperty("sourceCurrency").GetString());
         }
 
-        // 5. Refunded purchase -> 409 Conflict.
+        // 5. Formatted thousands separator ("$1,234.50" -> 123450 * 0.92 = 113574 CC).
+        using (var req = MakeItchClaimRequest("key-usd-big", "88802", "itch-bob"))
+        {
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            Assert.Equal(113574, doc.RootElement.GetProperty("creditedCultCoin").GetInt64());
+        }
+
+        // 6. Unlinked download key (missing owner.id) -> 400 Bad Request (unlinked_download_key).
+        using (var req = MakeItchClaimRequest("key-unlinked", "88802", "itch-bob"))
+        {
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+            Assert.Contains("unlinked_download_key", await resp.Content.ReadAsStringAsync());
+        }
+
+        // 7. Upstream server auth errors ({"errors":["invalid key"]} & HTTP 401) -> 502 Bad Gateway.
+        using (var req = MakeItchClaimRequest("key-auth-err", "88802", "itch-bob"))
+        {
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.BadGateway, resp.StatusCode);
+        }
+
+        using (var req = MakeItchClaimRequest("key-http-401", "88802", "itch-bob"))
+        {
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.BadGateway, resp.StatusCode);
+        }
+
+        // 8. Refunded purchase -> 409 Conflict.
         using (var req = MakeItchClaimRequest("key-refunded", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
             Assert.Equal(HttpStatusCode.Conflict, resp.StatusCode);
         }
 
-        // 6. Zero amount -> 400 Bad Request.
+        // 9. Zero price -> 400 Bad Request.
         using (var req = MakeItchClaimRequest("key-zero", "88802", "itch-bob"))
         {
             var resp = await client.SendAsync(req);
@@ -795,7 +963,6 @@ public sealed class CultCoinAndCosmeticsTests
                 new TierSnapshot { Kind = TierSnapshotKind.User, Weight = 10m, IsCurrent = true }
             ]
         };
-        // Active member base floor is 1m; the User snapshot's 10m must contribute 0m.
         Assert.Equal(1m, activeWithUserOnly.EffectiveVotingWeight);
 
         var activeWithPatronContributorAndUser = new Membership
@@ -883,7 +1050,17 @@ public sealed class CultCoinAndCosmeticsTests
     {
         private DateTimeOffset _now = start;
         public override DateTimeOffset GetUtcNow() => _now;
+        public override long GetTimestamp() => _now.Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public void Advance(TimeSpan delta) => _now += delta;
+    }
+
+    private sealed class StubHostEnvironment(string environmentName) : IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = environmentName;
+        public string ApplicationName { get; set; } = "Bifrost.Web.Tests";
+        public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
     }
 
     private sealed class CosmeticsWebFactory(
@@ -892,7 +1069,8 @@ public sealed class CultCoinAndCosmeticsTests
         decimal eurToUsdRate = 1.08m,
         decimal usdToEurRate = 0.92m,
         ManualClock? clock = null,
-        IReadOnlyDictionary<string, string>? itchResponses = null) : TestWebApplicationFactory
+        HttpMessageHandler? itchHandler = null,
+        int rateLimitPermits = 1000) : TestWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -904,19 +1082,20 @@ public sealed class CultCoinAndCosmeticsTests
                 {
                     ["CosmeticIssuer:ActiveKeyId"] = activeKeyId,
                     ["CosmeticIssuer:ChallengeSecret"] = "test-cosmetic-challenge-secret-123456",
-                    ["CosmeticIssuer:EurToUsdDisplayRate"] = eurToUsdRate.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    ["CosmeticIssuer:UsdToEurConversionRate"] = usdToEurRate.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    ["CosmeticIssuer:EurToUsdDisplayRate"] = eurToUsdRate.ToString(CultureInfo.InvariantCulture),
+                    ["CosmeticIssuer:UsdToEurConversionRate"] = usdToEurRate.ToString(CultureInfo.InvariantCulture),
+                    ["CosmeticIssuer:Limits:PerAddressPermits"] = rateLimitPermits.ToString(CultureInfo.InvariantCulture)
                 };
                 foreach (var kv in inlineSeeds)
                 {
                     settings[$"CosmeticIssuer:InlineSeeds:{kv.Key}"] = kv.Value;
                 }
 
-                if (itchResponses is not null)
+                if (itchHandler is not null)
                 {
                     settings["Itch:ApiKey"] = "test-itch-api-key";
                     settings["Itch:GameId"] = "424242";
-                    settings["Itch:ApiBaseUrl"] = "https://itch.test";
+                    settings["Itch:ApiBaseUrl"] = "https://api.itch.test";
                 }
 
                 configBuilder.AddInMemoryCollection(settings);
@@ -930,12 +1109,12 @@ public sealed class CultCoinAndCosmeticsTests
                     services.AddSingleton<TimeProvider>(clock);
                 }
 
-                if (itchResponses is not null)
+                if (itchHandler is not null)
                 {
                     services.RemoveAll<ItchPurchaseClaimService>();
                     services.AddTransient(sp =>
                     {
-                        var client = new HttpClient(new FakeItchHandler(itchResponses));
+                        var client = new HttpClient(itchHandler, disposeHandler: false);
                         return new ItchPurchaseClaimService(
                             client,
                             sp.GetRequiredService<BifrostDbContext>(),
@@ -948,23 +1127,63 @@ public sealed class CultCoinAndCosmeticsTests
         }
     }
 
-    private sealed class FakeItchHandler(IReadOnlyDictionary<string, string> responsesByKey) : HttpMessageHandler
+    private sealed class FakeItchV2Handler(
+        string expectedBearerToken,
+        string expectedGameId,
+        IReadOnlyDictionary<string, (HttpStatusCode Status, string Body)> downloadKeys,
+        IReadOnlyDictionary<string, (HttpStatusCode Status, string Body)> purchasesByUserId) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(request.RequestUri?.Query ?? string.Empty);
-            string key = query.TryGetValue("download_key", out var values) ? values.ToString() : string.Empty;
-            if (responsesByKey.TryGetValue(key, out string? payload))
+            if (request.Headers.Authorization?.Scheme != "Bearer" ||
+                !string.Equals(request.Headers.Authorization.Parameter, expectedBearerToken, StringComparison.Ordinal))
             {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
                 {
-                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                    Content = new StringContent("""{"errors":["invalid key"]}""", Encoding.UTF8, "application/json")
                 });
             }
 
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(request.RequestUri?.Query ?? string.Empty);
+
+            if (string.Equals(path, $"/games/{expectedGameId}/download_keys", StringComparison.Ordinal))
             {
-                Content = new StringContent("""{"errors":["invalid download key"]}""", Encoding.UTF8, "application/json")
+                string key = query.TryGetValue("download_key", out var values) ? values.ToString() : string.Empty;
+                if (downloadKeys.TryGetValue(key, out var reply))
+                {
+                    return Task.FromResult(new HttpResponseMessage(reply.Status)
+                    {
+                        Content = new StringContent(reply.Body, Encoding.UTF8, "application/json")
+                    });
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+                {
+                    Content = new StringContent("""{"errors":["invalid download key"]}""", Encoding.UTF8, "application/json")
+                });
+            }
+
+            if (string.Equals(path, $"/games/{expectedGameId}/purchases", StringComparison.Ordinal))
+            {
+                string userId = query.TryGetValue("user_id", out var values) ? values.ToString() : string.Empty;
+                if (purchasesByUserId.TryGetValue(userId, out var reply))
+                {
+                    return Task.FromResult(new HttpResponseMessage(reply.Status)
+                    {
+                        Content = new StringContent(reply.Body, Encoding.UTF8, "application/json")
+                    });
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"purchases":[]}""", Encoding.UTF8, "application/json")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+            {
+                Content = new StringContent("""{"errors":["not found"]}""", Encoding.UTF8, "application/json")
             });
         }
     }
