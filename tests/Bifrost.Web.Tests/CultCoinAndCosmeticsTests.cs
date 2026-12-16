@@ -862,6 +862,11 @@ public sealed class CultCoinAndCosmeticsTests
             DisplayName = displayName ?? identity,
             CreatedAtUtc = now,
             LastSeenAtUtc = now,
+            MemberProfile = new MemberProfile
+            {
+                Nickname = displayName ?? identity,
+                UpdatedAtUtc = now
+            },
             Membership = new Membership
             {
                 Id = Guid.NewGuid(),
