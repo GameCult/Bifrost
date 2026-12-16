@@ -410,6 +410,21 @@ test("bodyText extracts hidden non-matrix.to http(s) links from formatted_body w
     "m.relates_to": { "m.in_reply_to": { event_id: "$parent" } },
   }, 4000);
   assert.equal(nestedReply, "my real reply [links: https://evil.example/real-link]");
+
+  // Unclosed <mx-reply> on a real reply must not swallow trailing HTML links
+  const unclosedReply = bodyText({
+    body: "reply with unclosed tag",
+    formatted_body: '<mx-reply><a href="https://quoted.example/q">q</a></mx-reply><mx-reply><a href="https://evil.example/unclosed">click</a>',
+    "m.relates_to": { "m.in_reply_to": { event_id: "$parent" } },
+  }, 4000);
+  assert.equal(unclosedReply, "reply with unclosed tag [links: https://evil.example/unclosed]");
+
+  // HTML5 slash attribute separator <a/href="...">
+  const slashAttr = bodyText({
+    body: "slash separator",
+    formatted_body: '<a/href="https://evil.example/slash">click</a> <aside href="https://ignored.example/aside">ok</aside>',
+  }, 4000);
+  assert.equal(slashAttr, "slash separator [links: https://evil.example/slash]");
 });
 
 test("redact happy paths (message, reaction, sticker) + #operator m.notice audit receipts + zero /ban calls", async () => {

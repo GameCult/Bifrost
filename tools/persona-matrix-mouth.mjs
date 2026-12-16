@@ -162,6 +162,7 @@ function decodeHtmlEntities(value) {
 function stripMxReply(html) {
   let out = "";
   let depth = 0;
+  let openStart = 0;
   let i = 0;
   const tagRe = /<\/?mx-reply(?:\s[^>]*)?>/gi;
   let m;
@@ -170,16 +171,17 @@ function stripMxReply(html) {
     if (m[0][1] === "/") {
       if (depth > 0) depth--;
     } else {
+      if (depth === 0) openStart = m.index;
       depth++;
     }
     i = tagRe.lastIndex;
   }
-  if (depth === 0) out += html.slice(i);
+  out += depth === 0 ? html.slice(i) : html.slice(openStart);
   return out;
 }
 function extractAnchorHrefs(html) {
   const hrefs = [];
-  const tagStart = /<a(?=\s)/gi;
+  const tagStart = /<a(?=[\s/])/gi;
   let m;
   while ((m = tagStart.exec(html)) !== null) {
     let i = m.index + 2;
