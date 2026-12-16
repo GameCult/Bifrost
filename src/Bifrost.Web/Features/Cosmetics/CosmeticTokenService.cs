@@ -102,6 +102,17 @@ public sealed record RefreshChallengeResult(
     string? Challenge = null,
     long ExpiresAtUnix = 0);
 
+public enum DeviceBindingRevokeStatus
+{
+    Revoked,
+    AlreadyRevoked,
+    NotFound
+}
+
+public sealed record DeviceBindingRevokeResult(
+    DeviceBindingRevokeStatus Status,
+    string Message);
+
 /// <summary>
 /// Owns RFC 8628-style cosmetic device claims, device public-key bindings, stateless 30-second HMAC-SHA256
 /// PoP refresh challenges, and wire-exact RFC 8032 Ed25519 entitlement token minting.
@@ -633,6 +644,59 @@ public sealed class CosmeticTokenService(
             ct);
 
         return await MintForAccountAsync(account, pubKey32, binding!.Id, now, ct);
+    }
+
+    public async Task<CosmeticDeviceClaim?> FindDeviceClaimByCodeAsync(string? userCode, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(userCode))
+        {
+            return null;
+        }
+
+        string normalizedCode = userCode.Trim().ToUpperInvariant();
+        return await db.CosmeticDeviceClaims
+            .AsNoTracking()
+            .SingleOrDefaultAsync(x => x.UserCode == normalizedCode, ct);
+    }
+
+    public async Task<DeviceBindingRevokeResult> RevokeDeviceBindingAsync(
+        Guid userAccountId,
+        Guid bindingId,
+        CancellationToken ct)
+    {
+        var binding = await db.CosmeticDeviceBindings
+            .SingleOrDefaultAsync(x => x.Id == bindingId && x.UserAccountId == userAccountId, ct);
+        if (binding is null)
+        {
+            return new DeviceBindingRevokeResult(DeviceBindingRevokeStatus.NotFound, "Device binding not found.");
+        }
+
+        if (binding.RevokedAtUtc is not null)
+        {
+            return new DeviceBindingRevokeResult(DeviceBindingRevokeStatus.AlreadyRevoked, "Device binding is already revoked.");
+        }
+
+        binding.RevokedAtUtc = time.GetUtcNow();
+        await audit.RecordAsync(
+            userAccountId,
+            nameof(CosmeticDeviceBinding),
+            binding.Id,
+            "cosmetics.device.revoked",
+            $"Revoked cosmetic device binding {binding.Id:D} ({binding.Label}).",
+            ct);
+
+        return new DeviceBindingRevokeResult(DeviceBindingRevokeStatus.Revoked, "Device binding revoked.");
+    }
+
+    /// <summary>
+    /// Formats a short human-readable SHA-256 fingerprint for a canonical base64 Ed25519 device public key.
+    /// </summary>
+    public static string ComputePublicKeyFingerprint(string devicePublicKeyBase64)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(devicePublicKeyBase64);
+        byte[] hash = SHA256.HashData(bytes);
+        string hex = Convert.ToHexString(hash.AsSpan(0, 8));
+        return $"{hex[..4]}-{hex[4..8]}-{hex[8..12]}-{hex[12..16]}";
     }
 
     /// <summary>

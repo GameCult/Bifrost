@@ -57,11 +57,12 @@ public sealed record CultCoinReversalResult(
     string Message,
     long DebitedCoins = 0,
     long BalanceCoins = 0,
-    IReadOnlyList<ushort>? RevokedSkuShortIds = null);
+    IReadOnlyList<ushort>? RevokedSkuShortIds = null,
+    Guid? UserAccountId = null);
 
 /// <summary>
 /// Sole writer of <see cref="CultCoinWallet"/>, <see cref="CultCoinLedgerEntry"/>,
-/// <see cref="CosmeticUnlock"/>, and <see cref="ExternalPaymentReceipt"/>.
+/// <see cref="CosmeticUnlock"/>, <see cref="ExternalPaymentReceipt"/>, and <see cref="ExternalPaymentDispute"/>.
 /// Enforces closed-loop double-entry zero-sum accounting (EUR base: €1.00 = 100 CultCoin)
 /// and deterministic newest-first refund/chargeback clawback.
 /// </summary>
@@ -72,6 +73,8 @@ public sealed class CultCoinLedgerService(
 {
     private const string WalletEntityType = "CultCoinWallet";
     private const string ReceiptEntityType = "ExternalPaymentReceipt";
+    private const string DisputeUniqueIndex = "UX_ExternalPaymentDisputes_ReceiptId_DisputeId";
+    private const int MaxDisputeRetryAttempts = 3;
 
     public async Task<WalletAndUnlocksSnapshot> GetWalletAndUnlocksAsync(Guid userAccountId, CancellationToken ct)
     {
@@ -427,6 +430,228 @@ public sealed class CultCoinLedgerService(
             ownedSet.OrderBy(x => x).ToArray());
     }
 
+    public async Task<CultCoinReversalResult> ProcessDirectRefundAsync(
+        string provider,
+        string externalPaymentId,
+        long cumulativeRefundedCoins,
+        string revocationReason,
+        CancellationToken ct,
+        string? sourceCurrency = null)
+    {
+        if (string.IsNullOrWhiteSpace(provider) ||
+            string.IsNullOrWhiteSpace(externalPaymentId) ||
+            cumulativeRefundedCoins < 0)
+        {
+            return new CultCoinReversalResult(
+                CultCoinReversalStatus.InvalidRequest,
+                "Provider, external payment id, and a non-negative cumulative refund amount are required.");
+        }
+
+        string normalizedProvider = CosmeticPersistenceHelpers.Truncate(provider.Trim().ToLowerInvariant(), 32);
+        string normalizedPaymentId = CosmeticPersistenceHelpers.Truncate(externalPaymentId.Trim(), 128);
+        string normalizedReason = CosmeticPersistenceHelpers.Truncate(
+            string.IsNullOrWhiteSpace(revocationReason) ? "payment_refund" : revocationReason.Trim(),
+            64);
+
+        await using var tx = await CosmeticPersistenceHelpers.BeginRelationalTransactionAsync(db, ct);
+
+        var receipt = await LockReceiptAsync(normalizedProvider, normalizedPaymentId, ct);
+        if (receipt is null)
+        {
+            if (tx is not null)
+            {
+                await tx.RollbackAsync(ct);
+            }
+
+            return new CultCoinReversalResult(
+                CultCoinReversalStatus.ReceiptNotFound,
+                $"No payment receipt found for {normalizedProvider}:{normalizedPaymentId}.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(sourceCurrency) &&
+            !string.Equals(sourceCurrency.Trim(), receipt.SourceCurrency, StringComparison.OrdinalIgnoreCase))
+        {
+            if (tx is not null)
+            {
+                await tx.RollbackAsync(ct);
+            }
+
+            return new CultCoinReversalResult(
+                CultCoinReversalStatus.InvalidRequest,
+                $"CultCoin refund currency must be {receipt.SourceCurrency} (was '{sourceCurrency}').",
+                UserAccountId: receipt.UserAccountId);
+        }
+
+        long newDirectRefunded = Math.Max(
+            receipt.DirectRefundedCoins,
+            Math.Min(receipt.GrossCoins, cumulativeRefundedCoins));
+
+        long disputedSum = await db.ExternalPaymentDisputes
+            .Where(x => x.ExternalPaymentReceiptId == receipt.Id)
+            .SumAsync(x => (long?)x.AmountCoins, ct) ?? 0L;
+
+        long targetTotal = (long)Math.Min(
+            (decimal)receipt.GrossCoins,
+            (decimal)newDirectRefunded + disputedSum);
+
+        bool directChanged = newDirectRefunded != receipt.DirectRefundedCoins;
+        receipt.DirectRefundedCoins = newDirectRefunded;
+        long delta = targetTotal - receipt.RefundedCoins;
+
+        return await ApplyLockedReversalDeltaAsync(
+            tx,
+            receipt,
+            delta,
+            directChanged,
+            normalizedProvider,
+            normalizedPaymentId,
+            normalizedReason,
+            time.GetUtcNow(),
+            ct);
+    }
+
+    public async Task<CultCoinReversalResult> ProcessDisputeAsync(
+        string provider,
+        string externalPaymentId,
+        string disputeId,
+        long disputeAmountCoins,
+        string disputeStatus,
+        string revocationReason,
+        CancellationToken ct,
+        string? sourceCurrency = null)
+    {
+        if (string.IsNullOrWhiteSpace(provider) ||
+            string.IsNullOrWhiteSpace(externalPaymentId) ||
+            string.IsNullOrWhiteSpace(disputeId) ||
+            disputeAmountCoins <= 0)
+        {
+            return new CultCoinReversalResult(
+                CultCoinReversalStatus.InvalidRequest,
+                "Provider, external payment id, dispute id, and a positive dispute amount are required.");
+        }
+
+        string normalizedProvider = CosmeticPersistenceHelpers.Truncate(provider.Trim().ToLowerInvariant(), 32);
+        string normalizedPaymentId = CosmeticPersistenceHelpers.Truncate(externalPaymentId.Trim(), 128);
+        string normalizedDisputeId = CosmeticPersistenceHelpers.Truncate(disputeId.Trim(), 128);
+        string normalizedStatus = CosmeticPersistenceHelpers.Truncate(
+            string.IsNullOrWhiteSpace(disputeStatus) ? string.Empty : disputeStatus.Trim(),
+            40);
+        string normalizedReason = CosmeticPersistenceHelpers.Truncate(
+            string.IsNullOrWhiteSpace(revocationReason) ? "payment_dispute" : revocationReason.Trim(),
+            64);
+
+        for (int attempt = 0; ; attempt++)
+        {
+            await using var tx = await CosmeticPersistenceHelpers.BeginRelationalTransactionAsync(db, ct);
+
+            var receipt = await LockReceiptAsync(normalizedProvider, normalizedPaymentId, ct);
+            if (receipt is null)
+            {
+                if (tx is not null)
+                {
+                    await tx.RollbackAsync(ct);
+                }
+
+                return new CultCoinReversalResult(
+                    CultCoinReversalStatus.ReceiptNotFound,
+                    $"No payment receipt found for {normalizedProvider}:{normalizedPaymentId}.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(sourceCurrency) &&
+                !string.Equals(sourceCurrency.Trim(), receipt.SourceCurrency, StringComparison.OrdinalIgnoreCase))
+            {
+                if (tx is not null)
+                {
+                    await tx.RollbackAsync(ct);
+                }
+
+                return new CultCoinReversalResult(
+                    CultCoinReversalStatus.InvalidRequest,
+                    $"CultCoin dispute currency must be {receipt.SourceCurrency} (was '{sourceCurrency}').",
+                    UserAccountId: receipt.UserAccountId);
+            }
+
+            var now = time.GetUtcNow();
+            var existingDispute = await db.ExternalPaymentDisputes
+                .SingleOrDefaultAsync(
+                    x => x.ExternalPaymentReceiptId == receipt.Id && x.DisputeId == normalizedDisputeId,
+                    ct);
+
+            long existingDisputedSum = await db.ExternalPaymentDisputes
+                .Where(x => x.ExternalPaymentReceiptId == receipt.Id)
+                .SumAsync(x => (long?)x.AmountCoins, ct) ?? 0L;
+
+            bool metadataChanged = false;
+            if (existingDispute is not null)
+            {
+                if (!string.IsNullOrEmpty(normalizedStatus) &&
+                    !string.Equals(existingDispute.Status, normalizedStatus, StringComparison.Ordinal))
+                {
+                    existingDispute.Status = normalizedStatus;
+                    existingDispute.UpdatedAtUtc = now;
+                    metadataChanged = true;
+                }
+            }
+            else
+            {
+                db.ExternalPaymentDisputes.Add(new ExternalPaymentDispute
+                {
+                    ExternalPaymentReceiptId = receipt.Id,
+                    DisputeId = normalizedDisputeId,
+                    AmountCoins = disputeAmountCoins,
+                    Status = normalizedStatus,
+                    CreatedAtUtc = now,
+                    UpdatedAtUtc = now
+                });
+                metadataChanged = true;
+            }
+
+            if (!string.Equals(receipt.DisputeId, normalizedDisputeId, StringComparison.Ordinal))
+            {
+                receipt.DisputeId = normalizedDisputeId;
+                metadataChanged = true;
+            }
+
+            if (!string.IsNullOrEmpty(normalizedStatus) &&
+                !string.Equals(receipt.DisputeStatus, normalizedStatus, StringComparison.Ordinal))
+            {
+                receipt.DisputeStatus = normalizedStatus;
+                metadataChanged = true;
+            }
+
+            decimal totalDisputed = (decimal)existingDisputedSum + (existingDispute is null ? disputeAmountCoins : 0L);
+            long targetTotal = (long)Math.Min(
+                (decimal)receipt.GrossCoins,
+                (decimal)receipt.DirectRefundedCoins + totalDisputed);
+            long delta = targetTotal - receipt.RefundedCoins;
+
+            try
+            {
+                return await ApplyLockedReversalDeltaAsync(
+                    tx,
+                    receipt,
+                    delta,
+                    metadataChanged,
+                    normalizedProvider,
+                    normalizedPaymentId,
+                    normalizedReason,
+                    now,
+                    ct);
+            }
+            catch (DbUpdateException error) when (
+                attempt < MaxDisputeRetryAttempts - 1 &&
+                CosmeticPersistenceHelpers.IsUniqueViolation(error, DisputeUniqueIndex))
+            {
+                if (tx is not null)
+                {
+                    await tx.RollbackAsync(ct);
+                }
+
+                db.ChangeTracker.Clear();
+            }
+        }
+    }
+
     public async Task<CultCoinReversalResult> ProcessReversalAsync(
         string provider,
         string externalPaymentId,
@@ -451,9 +676,7 @@ public sealed class CultCoinLedgerService(
 
         await using var tx = await CosmeticPersistenceHelpers.BeginRelationalTransactionAsync(db, ct);
 
-        var receipt = await db.ExternalPaymentReceipts.SingleOrDefaultAsync(
-            x => x.Provider == normalizedProvider && x.ExternalPaymentId == normalizedPaymentId,
-            ct);
+        var receipt = await LockReceiptAsync(normalizedProvider, normalizedPaymentId, ct);
         if (receipt is null)
         {
             if (tx is not null)
@@ -489,8 +712,37 @@ public sealed class CultCoinLedgerService(
         }
 
         long cappedTarget = Math.Clamp(targetCumulativeRefundedCoins, 0L, receipt.GrossCoins);
+        if (string.IsNullOrWhiteSpace(disputeId) && cappedTarget > receipt.DirectRefundedCoins)
+        {
+            receipt.DirectRefundedCoins = cappedTarget;
+            metadataChanged = true;
+        }
+
         long delta = cappedTarget - receipt.RefundedCoins;
 
+        return await ApplyLockedReversalDeltaAsync(
+            tx,
+            receipt,
+            delta,
+            metadataChanged,
+            normalizedProvider,
+            normalizedPaymentId,
+            normalizedReason,
+            now,
+            ct);
+    }
+
+    private async Task<CultCoinReversalResult> ApplyLockedReversalDeltaAsync(
+        Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? tx,
+        ExternalPaymentReceipt receipt,
+        long delta,
+        bool metadataChanged,
+        string normalizedProvider,
+        string normalizedPaymentId,
+        string normalizedReason,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
         if (delta <= 0)
         {
             if (metadataChanged)
@@ -513,7 +765,8 @@ public sealed class CultCoinLedgerService(
                 "Reversal target is already accounted for.",
                 0,
                 currentBalance,
-                []);
+                [],
+                receipt.UserAccountId);
         }
 
         var wallet = await EnsureAndLockWalletAsync(receipt.UserAccountId, now, ct);
@@ -656,7 +909,29 @@ public sealed class CultCoinLedgerService(
             $"Processed reversal of {delta} CultCoin.",
             delta,
             wallet.BalanceCoins,
-            revokedSkuIds);
+            revokedSkuIds,
+            receipt.UserAccountId);
+    }
+
+    private async Task<ExternalPaymentReceipt?> LockReceiptAsync(
+        string normalizedProvider,
+        string normalizedPaymentId,
+        CancellationToken ct)
+    {
+        if (db.Database.IsRelational())
+        {
+            return await db.ExternalPaymentReceipts
+                .FromSqlInterpolated($"""
+                    SELECT * FROM "ExternalPaymentReceipts"
+                    WHERE "Provider" = {normalizedProvider} AND "ExternalPaymentId" = {normalizedPaymentId}
+                    FOR UPDATE
+                    """)
+                .SingleOrDefaultAsync(ct);
+        }
+
+        return await db.ExternalPaymentReceipts.SingleOrDefaultAsync(
+            x => x.Provider == normalizedProvider && x.ExternalPaymentId == normalizedPaymentId,
+            ct);
     }
 
     internal static string UserAccountKey(Guid userAccountId) => $"user:{userAccountId:D}";

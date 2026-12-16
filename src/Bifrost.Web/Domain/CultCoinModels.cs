@@ -106,6 +106,8 @@ public sealed class ExternalPaymentReceipt
 
     public long GrossCoins { get; set; }
 
+    public long DirectRefundedCoins { get; set; }
+
     public long RefundedCoins { get; set; }
 
     public string? CheckoutSessionId { get; set; }
@@ -115,6 +117,27 @@ public sealed class ExternalPaymentReceipt
     public string? DisputeStatus { get; set; }
 
     public DateTimeOffset SettledAtUtc { get; set; }
+
+    public DateTimeOffset UpdatedAtUtc { get; set; }
+}
+
+/// <summary>
+/// Per-dispute reversal row for an <see cref="ExternalPaymentReceipt"/>, ensuring each distinct
+/// provider dispute ID is accounted for at most once alongside cumulative direct refunds.
+/// </summary>
+public sealed class ExternalPaymentDispute
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    public Guid ExternalPaymentReceiptId { get; set; }
+
+    public string DisputeId { get; set; } = string.Empty;
+
+    public long AmountCoins { get; set; }
+
+    public string Status { get; set; } = string.Empty;
+
+    public DateTimeOffset CreatedAtUtc { get; set; }
 
     public DateTimeOffset UpdatedAtUtc { get; set; }
 }

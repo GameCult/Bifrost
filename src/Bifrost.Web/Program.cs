@@ -104,6 +104,7 @@ builder.Services.AddRazorPages(options =>
 {
     options.Conventions.AuthorizePage("/Membership/Status");
     options.Conventions.AuthorizePage("/Membership/LinkedAccounts");
+    options.Conventions.AuthorizeFolder("/Cosmetics");
     options.Conventions.AuthorizeFolder("/App", ActiveMemberRequirement.PolicyName);
     options.Conventions.AllowAnonymousToFolder("/Mill");
 });
@@ -175,6 +176,7 @@ builder.Services.AddHttpClient<StripeCheckoutService>(client =>
 builder.Services.AddSingleton<CosmeticKeyMaterial>();
 builder.Services.AddSingleton<CosmeticRateLimit>();
 builder.Services.AddScoped<CultCoinLedgerService>();
+builder.Services.AddScoped<UserEstateService>();
 builder.Services.AddScoped<CosmeticTokenService>();
 builder.Services.AddHttpClient<ItchPurchaseClaimService>(client =>
 {

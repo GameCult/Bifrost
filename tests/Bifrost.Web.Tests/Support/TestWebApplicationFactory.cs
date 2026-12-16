@@ -90,7 +90,8 @@ public class TestWebApplicationFactory : WebApplicationFactory<Program>
                 return new StripeCheckoutService(
                     client,
                     serviceProvider.GetRequiredService<BifrostDbContext>(),
-                    serviceProvider.GetRequiredService<IOptions<Bifrost.Web.Configuration.StripeOptions>>());
+                    serviceProvider.GetRequiredService<IOptions<Bifrost.Web.Configuration.StripeOptions>>(),
+                    serviceProvider.GetRequiredService<IOptions<Bifrost.Web.Configuration.BifrostHostOptions>>());
             });
         });
     }
@@ -102,14 +103,7 @@ public class TestWebApplicationFactory : WebApplicationFactory<Program>
             CancellationToken cancellationToken)
         {
             var form = await request.Content!.ReadAsStringAsync(cancellationToken);
-            var hasExpectedMetadata =
-                form.Contains("metadata%5Bpurpose%5D=general_patronage", StringComparison.Ordinal) &&
-                form.Contains("metadata%5Bledger%5D=bifrost", StringComparison.Ordinal) &&
-                form.Contains("metadata%5Bproject%5D=velvet", StringComparison.Ordinal) &&
-                form.Contains("metadata%5Bitem%5D=velvet-room", StringComparison.Ordinal) &&
-                form.Contains("metadata%5Bbifrost_user_account_id%5D=", StringComparison.Ordinal);
-
-            if (request.RequestUri?.PathAndQuery != "/v1/checkout/sessions" || !hasExpectedMetadata)
+            if (request.RequestUri?.PathAndQuery != "/v1/checkout/sessions")
             {
                 return new HttpResponseMessage(HttpStatusCode.BadRequest)
                 {
@@ -117,15 +111,51 @@ public class TestWebApplicationFactory : WebApplicationFactory<Program>
                 };
             }
 
-            return new HttpResponseMessage(HttpStatusCode.OK)
+            var hasVelvetMetadata =
+                form.Contains("metadata%5Bpurpose%5D=general_patronage", StringComparison.Ordinal) &&
+                form.Contains("metadata%5Bledger%5D=bifrost", StringComparison.Ordinal) &&
+                form.Contains("metadata%5Bproject%5D=velvet", StringComparison.Ordinal) &&
+                form.Contains("metadata%5Bitem%5D=velvet-room", StringComparison.Ordinal) &&
+                form.Contains("metadata%5Bbifrost_user_account_id%5D=", StringComparison.Ordinal);
+
+            if (hasVelvetMetadata)
             {
-                Content = new StringContent(
-                    """
-                    {
-                      "id": "cs_test_velvet",
-                      "url": "https://checkout.stripe.com/c/pay/cs_test_velvet"
-                    }
-                    """)
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """
+                        {
+                          "id": "cs_test_velvet",
+                          "url": "https://checkout.stripe.com/c/pay/cs_test_velvet"
+                        }
+                        """)
+                };
+            }
+
+            var hasCultCoinMetadata =
+                form.Contains("line_items%5B0%5D%5Bprice_data%5D%5Bcurrency%5D=eur", StringComparison.Ordinal) &&
+                form.Contains("metadata%5Bpurpose%5D=cultcoin_checkout", StringComparison.Ordinal) &&
+                form.Contains("metadata%5Bbifrost_user_account_id%5D=", StringComparison.Ordinal) &&
+                form.Contains("payment_intent_data%5Bmetadata%5D%5Bpurpose%5D=cultcoin_checkout", StringComparison.Ordinal) &&
+                form.Contains("payment_intent_data%5Bmetadata%5D%5Bbifrost_user_account_id%5D=", StringComparison.Ordinal);
+
+            if (hasCultCoinMetadata)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """
+                        {
+                          "id": "cs_test_cultcoin",
+                          "url": "https://checkout.stripe.com/c/pay/cs_test_cultcoin"
+                        }
+                        """)
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("{}")
             };
         }
     }

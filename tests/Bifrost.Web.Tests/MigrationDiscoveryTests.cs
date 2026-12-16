@@ -36,6 +36,7 @@ public sealed class MigrationDiscoveryTests
         "20261203120000_DropAccountMergeTables",
         "20261209120000_AddChannelScopedInvites",
         "20261216120000_AddCultCoinAndCosmetics",
+        "20261216180000_HardenCut28cReversalsAndUserEstate",
     ];
 
     // Database.GetMigrations() reads assembly metadata only; no connection is opened.

@@ -1,0 +1,310 @@
+@page
+@using Bifrost.Web.Features.Cosmetics
+@using Bifrost.Web.Features.Patronage
+@model Bifrost.Web.Pages.Cosmetics.IndexModel
+@{
+    ViewData["Title"] = "Cosmetics & CultCoin";
+}
+
+<section class="panel">
+    <div class="panel-header">
+        <div>
+            <span class="eyebrow">RustToDust &amp; GameCult shop</span>
+            <h1>Cosmetics &amp; CultCoin</h1>
+            <p class="panel-intro">
+                Settled strictly in EUR (&euro;1.00 = 100 CultCoin, 1 CC = &euro;0.01). Exact-change checkout with zero forced packs.
+                USD amounts are approximate informative references (EUR/USD @Model.EurToUsdDisplayRate.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)).
+            </p>
+        </div>
+        <div class="panel-actions">
+            <a class="button secondary" asp-page="/Cosmetics/Devices">Game devices</a>
+            <a class="button ghost" asp-page="/Cosmetics/Claim">Approve device code</a>
+        </div>
+    </div>
+
+    @if (Model.IsSuspended)
+    {
+        <div class="callout warning" role="alert">
+            Your account is currently suspended. Cosmetic purchases, top-ups, and Itch claims are unavailable while suspended.
+        </div>
+    }
+
+    @if (!string.IsNullOrEmpty(Model.CheckoutBanner))
+    {
+        <div class="callout" role="status">@Model.CheckoutBanner</div>
+    }
+
+    @if (!string.IsNullOrEmpty(Model.Notice))
+    {
+        <div class="callout success" role="status">@Model.Notice</div>
+    }
+
+    @if (!string.IsNullOrEmpty(Model.ErrorMessage))
+    {
+        <div class="callout warning" role="alert">@Model.ErrorMessage</div>
+    }
+
+    <div class="status-grid">
+        <div class="status-card">
+            <span>CultCoin balance</span>
+            <strong>@Model.FormatEur(Model.BalanceCoins)</strong>
+            <div class="muted">@Model.BalanceCoins CC (approx. @Model.FormatUsdApprox(Model.BalanceCoins) USD)</div>
+        </div>
+
+        <div class="status-card">
+            <span>User Estate standing</span>
+            @if (Model.EstateState.HasUserEstate)
+            {
+                <div class="inline-actions" style="margin-top: 0.45rem;">
+                    <span class="pill success">User Estate active</span>
+                </div>
+                <div class="muted" style="margin-top: 0.45rem;">
+                    Net confirmed spend @Model.FormatEur(Model.EstateState.NetConfirmedCoins) (@Model.FormatCoins(Model.EstateState.NetConfirmedCoins) CC, approx. @Model.FormatUsdApprox(Model.EstateState.NetConfirmedCoins) USD) &ge; @Model.FormatEur(Model.EstateState.ThresholdCoins) (@Model.FormatCoins(Model.EstateState.ThresholdCoins) CC, approx. @Model.FormatUsdApprox(Model.EstateState.ThresholdCoins) USD) &mdash; full GameCult chat standing is active.
+                </div>
+            }
+            else
+            {
+                <strong>@Model.FormatEur(Model.EstateState.NetConfirmedCoins) / @Model.FormatEur(Model.EstateState.ThresholdCoins)</strong>
+                <div class="muted">
+                    @Model.FormatCoins(Model.EstateState.NetConfirmedCoins) / @Model.FormatCoins(Model.EstateState.ThresholdCoins) CC (approx. @Model.FormatUsdApprox(Model.EstateState.NetConfirmedCoins) / @Model.FormatUsdApprox(Model.EstateState.ThresholdCoins) USD)
+                </div>
+                <progress value="@Model.EstateProgressPercent" max="100" style="width: 100%; margin: 0.45rem 0;"></progress>
+                <div class="muted">
+                    @Model.FormatEur(Model.EstateState.ThresholdCoins) (@Model.FormatCoins(Model.EstateState.ThresholdCoins) CC, approx. @Model.FormatUsdApprox(Model.EstateState.ThresholdCoins) USD) cumulative net confirmed spend (Stripe or Itch) unlocks full GameCult chat standing in place.
+                </div>
+            }
+        </div>
+
+        <div class="status-card">
+            <span>Owned cosmetics</span>
+            <strong>@Model.OwnedUnlocks.Count / @CosmeticSkuCatalog.All.Count</strong>
+            <div class="muted">
+                <a asp-page="/Cosmetics/Devices" style="text-decoration: underline;">Manage bound game devices &rarr;</a>
+            </div>
+        </div>
+    </div>
+</section>
+
+@foreach (var group in Model.CatalogGroups)
+{
+    <section class="panel" style="margin-top: 1.5rem;">
+        <span class="eyebrow">@group.Title</span>
+        <h2>@group.Title</h2>
+        <p class="panel-intro">@group.Description</p>
+
+        <div class="preview-grid">
+            @foreach (var item in group.Items)
+            {
+                bool owned = Model.OwnedSkuIds.Contains(item.ShortId);
+                long shortfall = item.PriceCoins - Model.BalanceCoins;
+
+                <article class="preview-card">
+                    <div class="panel-header" style="margin-bottom: 0.5rem;">
+                        <h3 style="margin: 0;">@item.DisplayName</h3>
+                        @if (owned)
+                        {
+                            <span class="pill success">Owned</span>
+                        }
+                    </div>
+                    <div class="table-meta">@item.Slot &middot; <code>@item.SkuId</code> &middot; #@item.ShortId</div>
+                    <p style="margin: 0.75rem 0;">
+                        <strong>@Model.FormatEur(item.EurCents)</strong>
+                        <span class="muted">(@item.PriceCoins CC, approx. @Model.FormatUsdApprox(item.EurCents) USD)</span>
+                    </p>
+
+                    @if (owned)
+                    {
+                        <p class="muted" style="margin: 0;">Included in your device entitlement tokens.</p>
+                    }
+                    else if (Model.IsSuspended)
+                    {
+                        <p class="muted" style="margin: 0;">Unavailable while suspended.</p>
+                    }
+                    else if (shortfall <= 0)
+                    {
+                        <form method="post" asp-page-handler="Unlock">
+                            <input type="hidden" name="skuShortId" value="@item.ShortId" />
+                            <button class="button" type="submit">Unlock with balance</button>
+                        </form>
+                    }
+                    else if (!Model.IsStripeCheckoutConfigured)
+                    {
+                        <p class="muted" style="margin: 0;">
+                            Need @Model.FormatEur(shortfall) (@shortfall CC) more. Stripe checkout is not configured on this server.
+                        </p>
+                    }
+                    else if (shortfall >= StripeCheckoutService.MinCultCoinCheckoutCoins)
+                    {
+                        <form method="post" asp-page-handler="BuyShortfall">
+                            <input type="hidden" name="skuShortId" value="@item.ShortId" />
+                            <button class="button warm" type="submit">
+                                Buy exact shortfall: @Model.FormatEur(shortfall)
+                            </button>
+                            <div class="hint" style="margin-top: 0.45rem;">
+                                Charges exact @Model.FormatEur(shortfall) (@shortfall CC, approx. @Model.FormatUsdApprox(shortfall) USD) &mdash; 0 CC leftover and unlocks immediately.
+                            </div>
+                        </form>
+                    }
+                    else
+                    {
+                        long minCharge = StripeCheckoutService.MinCultCoinCheckoutCoins;
+                        long remainder = minCharge - shortfall;
+                        <form method="post" asp-page-handler="BuyShortfall">
+                            <input type="hidden" name="skuShortId" value="@item.ShortId" />
+                            <button class="button warm" type="submit">
+                                Pay @Model.FormatEur(minCharge) minimum &amp; unlock
+                            </button>
+                            <div class="hint" style="margin-top: 0.45rem;">
+                                Shortfall is @Model.FormatEur(shortfall) (@shortfall CC). Stripe&rsquo;s processor minimum is @Model.FormatEur(minCharge) (@minCharge CC, approx. @Model.FormatUsdApprox(minCharge) USD); @remainder CC (@Model.FormatEur(remainder)) remains in your wallet.
+                            </div>
+                        </form>
+                    }
+                </article>
+            }
+        </div>
+    </section>
+}
+
+<section class="panel-grid" style="margin-top: 1.5rem;">
+    <article class="panel">
+        <span class="eyebrow">Exact EUR top-up</span>
+        <h2>Custom CultCoin top-up</h2>
+        <p class="panel-intro">
+            Add any exact amount from @Model.FormatEur(StripeCheckoutService.MinCultCoinCheckoutCoins) to @Model.FormatEur(StripeCheckoutService.MaxCultCoinCheckoutCoins) in EUR. No forced bundles.
+        </p>
+
+        @if (!Model.IsStripeCheckoutConfigured)
+        {
+            <div class="callout">Stripe checkout is not configured on this server.</div>
+        }
+        else if (Model.IsSuspended)
+        {
+            <div class="callout warning">Top-ups are unavailable while your account is suspended.</div>
+        }
+        else
+        {
+            <form method="post" asp-page-handler="TopUp" class="stack-form">
+                <div class="field">
+                    <label asp-for="TopUpEurInput">Amount in EUR (&euro;0.50 &ndash; &euro;500.00)</label>
+                    <input asp-for="TopUpEurInput" inputmode="decimal" placeholder="2.50" />
+                </div>
+                <div class="panel-actions">
+                    <button class="button" type="submit">Continue to Stripe (EUR)</button>
+                </div>
+            </form>
+        }
+    </article>
+
+    <article class="panel">
+        <span class="eyebrow">Itch.io purchase</span>
+        <h2>Claim Itch.io download key</h2>
+        <p class="panel-intro">
+            Bought RustToDust on Itch.io? Paste your download key to credit your purchase value in CultCoin (1:1 EUR, converted from USD) toward cosmetics and User Estate standing.
+        </p>
+
+        @if (!Model.IsItchConfigured)
+        {
+            <div class="callout">Itch.io purchase claiming is not configured on this server.</div>
+        }
+        else if (Model.IsSuspended)
+        {
+            <div class="callout warning">Itch claims are unavailable while your account is suspended.</div>
+        }
+        else
+        {
+            <form method="post" asp-page-handler="ClaimItch" class="stack-form">
+                <div class="field">
+                    <label asp-for="ItchDownloadKey">Itch.io download key</label>
+                    <input asp-for="ItchDownloadKey" autocomplete="off" placeholder="Paste download key" />
+                </div>
+                <div class="panel-actions">
+                    <button class="button secondary" type="submit">Claim Itch purchase</button>
+                </div>
+            </form>
+        }
+    </article>
+</section>
+
+<section class="panel" style="margin-top: 1.5rem;">
+    <div class="panel-header">
+        <div>
+            <span class="eyebrow">Owned unlocks</span>
+            <h2>Your active cosmetic unlocks</h2>
+        </div>
+        <a class="button secondary" asp-page="/Cosmetics/Devices">Bind or refresh devices</a>
+    </div>
+
+    @if (Model.OwnedUnlocks.Count == 0)
+    {
+        <div class="empty-state">No cosmetics unlocked yet.</div>
+    }
+    else
+    {
+        <div class="table-shell">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Cosmetic</th>
+                        <th>SKU</th>
+                        <th>Paid</th>
+                        <th>Unlocked (UTC)</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var unlock in Model.OwnedUnlocks)
+                    {
+                        CosmeticSkuCatalog.TryGetByShortId((ushort)unlock.SkuShortId, out var def);
+                        <tr>
+                            <td><strong>@(def?.DisplayName ?? $"SKU #{unlock.SkuShortId}")</strong></td>
+                            <td><code>@(def?.SkuId ?? unlock.SkuShortId.ToString())</code></td>
+                            <td>
+                                @Model.FormatEur(unlock.PaidCoins)
+                                <span class="muted">(@unlock.PaidCoins CC, approx. @Model.FormatUsdApprox(unlock.PaidCoins) USD)</span>
+                            </td>
+                            <td>@unlock.UnlockedAtUtc.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>
+
+<section class="panel" style="margin-top: 1.5rem;">
+    <span class="eyebrow">Double-entry wallet ledger</span>
+    <h2>Recent CultCoin history</h2>
+
+    @if (Model.RecentLedger.Count == 0)
+    {
+        <div class="empty-state">No CultCoin ledger entries yet.</div>
+    }
+    else
+    {
+        <div class="table-shell">
+            <table>
+                <thead>
+                    <tr>
+                        <th>When (UTC)</th>
+                        <th>Kind</th>
+                        <th>Amount</th>
+                        <th>Note</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var entry in Model.RecentLedger)
+                    {
+                        <tr>
+                            <td>@entry.OccurredAtUtc.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)</td>
+                            <td><span class="pill">@entry.EntryKind</span></td>
+                            <td>
+                                <strong>@Model.FormatSignedEur(entry.DeltaCoins)</strong>
+                                <span class="muted">(@(entry.DeltaCoins >= 0 ? "+" : "")@entry.DeltaCoins CC, approx. @Model.FormatUsdApprox(Math.Abs(entry.DeltaCoins)) USD)</span>
+                            </td>
+                            <td>@entry.Note</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>

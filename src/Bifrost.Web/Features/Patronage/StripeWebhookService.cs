@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -5,6 +6,7 @@ using System.Text.Json.Serialization;
 using Bifrost.Web.Configuration;
 using Bifrost.Web.Data;
 using Bifrost.Web.Domain;
+using Bifrost.Web.Features.Cosmetics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -13,8 +15,14 @@ namespace Bifrost.Web.Features.Patronage;
 public sealed class StripeWebhookService(
     BifrostDbContext dbContext,
     PatronageService patronageService,
-    IOptions<StripeOptions> options)
+    CultCoinLedgerService cultCoinLedger,
+    UserEstateService userEstateService,
+    TimeProvider timeProvider,
+    IOptions<StripeOptions> options,
+    ILogger<StripeWebhookService> logger)
 {
+    public const long MaxSignatureAgeSeconds = 300L;
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     public async Task<StripeWebhookResult> ProcessAsync(
@@ -28,32 +36,107 @@ public sealed class StripeWebhookService(
             return StripeWebhookResult.NotConfigured("Stripe webhook processing is not configured.");
         }
 
-        if (!HasValidSignature(signatureHeader, payload, stripeOptions.WebhookSecret))
+        var signatureValidation = ValidateSignature(signatureHeader, payload, stripeOptions.WebhookSecret);
+        if (signatureValidation == SignatureValidationResult.InvalidSignature)
         {
             return StripeWebhookResult.Unauthorized("Invalid Stripe webhook signature.");
         }
 
-        StripeWebhookEvent? stripeEvent;
+        if (signatureValidation == SignatureValidationResult.TimestampOutsideWindow)
+        {
+            return StripeWebhookResult.BadRequest("Stripe webhook signature timestamp is outside the 5-minute replay window.");
+        }
+
+        JsonDocument doc;
         try
         {
-            stripeEvent = JsonSerializer.Deserialize<StripeWebhookEvent>(payload, JsonOptions);
+            doc = JsonDocument.Parse(payload);
         }
         catch (JsonException)
         {
             return StripeWebhookResult.BadRequest("Stripe webhook payload is not valid JSON.");
         }
 
-        if (stripeEvent is null || string.IsNullOrWhiteSpace(stripeEvent.Id))
+        using (doc)
         {
-            return StripeWebhookResult.BadRequest("Stripe webhook payload is missing an event id.");
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return StripeWebhookResult.BadRequest("Stripe webhook payload must be a JSON object.");
+            }
+
+            string? eventId = ReadString(root, "id");
+            if (string.IsNullOrWhiteSpace(eventId))
+            {
+                return StripeWebhookResult.BadRequest("Stripe webhook payload is missing an event id.");
+            }
+
+            string eventType = ReadString(root, "type") ?? string.Empty;
+            long eventCreated = ReadInt64(root, "created") ?? 0L;
+
+            if (!root.TryGetProperty("data", out var dataElement) ||
+                dataElement.ValueKind != JsonValueKind.Object ||
+                !dataElement.TryGetProperty("object", out var dataObject) ||
+                dataObject.ValueKind != JsonValueKind.Object)
+            {
+                return StripeWebhookResult.BadRequest("Stripe webhook payload is missing data.object.");
+            }
+
+            if (string.Equals(eventType, "checkout.session.completed", StringComparison.OrdinalIgnoreCase))
+            {
+                return await HandleCheckoutSessionCompletedAsync(
+                    eventId,
+                    eventCreated,
+                    dataObject,
+                    stripeOptions,
+                    cancellationToken);
+            }
+
+            if (string.Equals(eventType, "charge.refunded", StringComparison.OrdinalIgnoreCase))
+            {
+                return await HandleChargeRefundedAsync(dataObject, cancellationToken);
+            }
+
+            if (string.Equals(eventType, "charge.dispute.created", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(eventType, "charge.dispute.funds_withdrawn", StringComparison.OrdinalIgnoreCase))
+            {
+                return await HandleChargeDisputeAsync(dataObject, cancellationToken);
+            }
+
+            return StripeWebhookResult.Ignored($"Ignored Stripe event type '{eventType}'.");
+        }
+    }
+
+    private async Task<StripeWebhookResult> HandleCheckoutSessionCompletedAsync(
+        string eventId,
+        long eventCreated,
+        JsonElement sessionElement,
+        StripeOptions stripeOptions,
+        CancellationToken cancellationToken)
+    {
+        StripeCheckoutSession? session;
+        try
+        {
+            session = sessionElement.Deserialize<StripeCheckoutSession>(JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return StripeWebhookResult.BadRequest("Stripe checkout session payload is invalid.");
         }
 
-        if (!string.Equals(stripeEvent.Type, "checkout.session.completed", StringComparison.OrdinalIgnoreCase))
+        if (session is null)
         {
-            return StripeWebhookResult.Ignored($"Ignored Stripe event type '{stripeEvent.Type}'.");
+            return StripeWebhookResult.BadRequest("Stripe checkout session payload is missing.");
         }
 
-        var session = stripeEvent.Data.Object;
+        session.Metadata ??= [];
+
+        if (session.Metadata.TryGetValue("purpose", out var purpose) &&
+            string.Equals(purpose, StripeCheckoutService.CultCoinCheckoutPurpose, StringComparison.OrdinalIgnoreCase))
+        {
+            return await HandleCultCoinCheckoutCompletedAsync(session, cancellationToken);
+        }
+
         if (!string.Equals(session.PaymentStatus, "paid", StringComparison.OrdinalIgnoreCase))
         {
             return StripeWebhookResult.Ignored($"Ignored Stripe checkout session with payment status '{session.PaymentStatus}'.");
@@ -91,16 +174,221 @@ public sealed class StripeWebhookService(
             currencyCode,
             session.Id,
             ExternalPatronProvider.Stripe,
-            stripeEvent.Id,
+            eventId,
             session.Customer,
             string.Empty,
-            DateTimeOffset.FromUnixTimeSeconds(stripeEvent.Created),
+            DateTimeOffset.FromUnixTimeSeconds(eventCreated),
             isCurrentRecurringSupport: false,
             BuildNotes(session),
             cancellationToken,
             projectId.ProjectId);
 
         return StripeWebhookResult.Processed("Stripe patronage support event recorded.");
+    }
+
+    private async Task<StripeWebhookResult> HandleCultCoinCheckoutCompletedAsync(
+        StripeCheckoutSession session,
+        CancellationToken cancellationToken)
+    {
+        if (!string.Equals(session.PaymentStatus, "paid", StringComparison.OrdinalIgnoreCase))
+        {
+            return StripeWebhookResult.BadRequest(
+                $"CultCoin checkout session payment_status must be 'paid' (was '{session.PaymentStatus}').");
+        }
+
+        if (!string.Equals(session.Currency, "eur", StringComparison.OrdinalIgnoreCase))
+        {
+            return StripeWebhookResult.BadRequest(
+                $"CultCoin checkout session must settle in EUR (was '{session.Currency}').");
+        }
+
+        if (session.AmountTotal is null or <= 0)
+        {
+            return StripeWebhookResult.BadRequest("CultCoin checkout session is missing a positive amount_total.");
+        }
+
+        if (string.IsNullOrWhiteSpace(session.PaymentIntent))
+        {
+            return StripeWebhookResult.BadRequest("CultCoin checkout session is missing payment_intent.");
+        }
+
+        if (!session.Metadata.TryGetValue("bifrost_user_account_id", out var userAccountIdText) ||
+            !Guid.TryParse(userAccountIdText, out var userAccountId))
+        {
+            return StripeWebhookResult.BadRequest("CultCoin checkout session is missing a valid bifrost_user_account_id.");
+        }
+
+        long amountTotal = session.AmountTotal.Value;
+        string paymentIntentId = session.PaymentIntent.Trim();
+        string note = $"Stripe CultCoin checkout ({session.Id})";
+
+        var credit = await cultCoinLedger.CreditFromReceiptAsync(
+            provider: "stripe",
+            externalPaymentId: paymentIntentId,
+            userAccountId: userAccountId,
+            sourceCurrency: "eur",
+            sourceAmountMinor: amountTotal,
+            grossCoins: amountTotal,
+            checkoutSessionId: session.Id,
+            note: note,
+            ct: cancellationToken);
+
+        if (credit.Status is CultCoinCreditStatus.AccountNotFound or CultCoinCreditStatus.AccountSuspended or CultCoinCreditStatus.InvalidRequest)
+        {
+            return StripeWebhookResult.BadRequest(credit.Message);
+        }
+
+        if (credit.Status == CultCoinCreditStatus.Credited)
+        {
+            if (session.Metadata.TryGetValue("auto_fulfill_skus", out var autoSkusText) &&
+                !string.IsNullOrWhiteSpace(autoSkusText))
+            {
+                var skus = ParseValidAutoFulfillSkus(autoSkusText);
+                if (skus.Length > 0)
+                {
+                    var purchase = await cultCoinLedger.PurchaseSkusAsync(userAccountId, skus, cancellationToken);
+                    if (purchase.Status != CosmeticPurchaseStatus.Purchased)
+                    {
+                        logger.LogWarning(
+                            "CultCoin Stripe checkout {SessionId} credited {Amount} CC for account {AccountId}, but auto-fulfill of [{Skus}] returned {Status}: {Message}. Coins remain in wallet.",
+                            session.Id,
+                            amountTotal,
+                            userAccountId,
+                            string.Join(",", skus),
+                            purchase.Status,
+                            purchase.Message);
+                    }
+                }
+            }
+
+            await userEstateService.RefreshUserEstateAsync(userAccountId, cancellationToken);
+            return StripeWebhookResult.Processed("Stripe CultCoin checkout credited.");
+        }
+
+        if (credit.Receipt is not null)
+        {
+            await userEstateService.RefreshUserEstateAsync(credit.Receipt.UserAccountId, cancellationToken);
+        }
+
+        return StripeWebhookResult.Processed("Stripe CultCoin checkout already recorded.");
+    }
+
+    private async Task<StripeWebhookResult> HandleChargeRefundedAsync(
+        JsonElement chargeElement,
+        CancellationToken cancellationToken)
+    {
+        string? paymentIntentId = ReadString(chargeElement, "payment_intent");
+        if (string.IsNullOrWhiteSpace(paymentIntentId))
+        {
+            return StripeWebhookResult.Ignored("Ignored Stripe charge.refunded event without payment_intent.");
+        }
+
+        long? amountRefunded = ReadInt64(chargeElement, "amount_refunded");
+        if (amountRefunded is null or < 0)
+        {
+            return StripeWebhookResult.BadRequest("Stripe charge.refunded event is missing a valid amount_refunded.");
+        }
+
+        string normalizedPaymentIntentId = paymentIntentId.Trim();
+        string? currency = ReadString(chargeElement, "currency");
+
+        var reversal = await cultCoinLedger.ProcessDirectRefundAsync(
+            provider: "stripe",
+            externalPaymentId: normalizedPaymentIntentId,
+            cumulativeRefundedCoins: amountRefunded.Value,
+            revocationReason: "stripe_refund",
+            ct: cancellationToken,
+            sourceCurrency: currency);
+
+        if (reversal.Status == CultCoinReversalStatus.ReceiptNotFound)
+        {
+            return StripeWebhookResult.Ignored(
+                $"Ignored Stripe charge.refunded for non-CultCoin payment intent '{normalizedPaymentIntentId}'.");
+        }
+
+        if (reversal.Status == CultCoinReversalStatus.InvalidRequest)
+        {
+            return StripeWebhookResult.BadRequest(reversal.Message);
+        }
+
+        if (reversal.UserAccountId is { } userAccountId)
+        {
+            await userEstateService.RefreshUserEstateAsync(userAccountId, cancellationToken);
+        }
+
+        return StripeWebhookResult.Processed(
+            reversal.Status == CultCoinReversalStatus.Processed
+                ? $"Stripe CultCoin refund processed ({reversal.DebitedCoins} CC reversed)."
+                : "Stripe CultCoin refund already accounted for.");
+    }
+
+    private async Task<StripeWebhookResult> HandleChargeDisputeAsync(
+        JsonElement disputeElement,
+        CancellationToken cancellationToken)
+    {
+        string? disputeId = ReadString(disputeElement, "id");
+        string? paymentIntentId = ReadString(disputeElement, "payment_intent");
+        if (string.IsNullOrWhiteSpace(disputeId) || string.IsNullOrWhiteSpace(paymentIntentId))
+        {
+            return StripeWebhookResult.Ignored("Ignored Stripe dispute event without dispute id or payment_intent.");
+        }
+
+        long? disputeAmount = ReadInt64(disputeElement, "amount");
+        if (disputeAmount is null or <= 0)
+        {
+            return StripeWebhookResult.BadRequest("Stripe dispute event is missing a positive amount.");
+        }
+
+        string normalizedDisputeId = disputeId.Trim();
+        string normalizedPaymentIntentId = paymentIntentId.Trim();
+        string disputeStatus = ReadString(disputeElement, "status") ?? string.Empty;
+        string? currency = ReadString(disputeElement, "currency");
+
+        var reversal = await cultCoinLedger.ProcessDisputeAsync(
+            provider: "stripe",
+            externalPaymentId: normalizedPaymentIntentId,
+            disputeId: normalizedDisputeId,
+            disputeAmountCoins: disputeAmount.Value,
+            disputeStatus: disputeStatus,
+            revocationReason: "stripe_dispute",
+            ct: cancellationToken,
+            sourceCurrency: currency);
+
+        if (reversal.Status == CultCoinReversalStatus.ReceiptNotFound)
+        {
+            return StripeWebhookResult.Ignored(
+                $"Ignored Stripe dispute '{normalizedDisputeId}' for non-CultCoin payment intent '{normalizedPaymentIntentId}'.");
+        }
+
+        if (reversal.Status == CultCoinReversalStatus.InvalidRequest)
+        {
+            return StripeWebhookResult.BadRequest(reversal.Message);
+        }
+
+        if (reversal.UserAccountId is { } userAccountId)
+        {
+            await userEstateService.RefreshUserEstateAsync(userAccountId, cancellationToken);
+        }
+
+        return StripeWebhookResult.Processed(
+            reversal.Status == CultCoinReversalStatus.Processed
+                ? $"Stripe CultCoin dispute '{normalizedDisputeId}' processed ({reversal.DebitedCoins} CC reversed)."
+                : $"Stripe CultCoin dispute '{normalizedDisputeId}' status synchronized.");
+    }
+
+    private static ushort[] ParseValidAutoFulfillSkus(string rawCsv)
+    {
+        var valid = new SortedSet<ushort>();
+        foreach (string part in rawCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (ushort.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out ushort skuId) &&
+                CosmeticSkuCatalog.TryGetByShortId(skuId, out _))
+            {
+                valid.Add(skuId);
+            }
+        }
+
+        return [.. valid];
     }
 
     private async Task<UserAccount?> ResolvePatronageAccountAsync(
@@ -185,7 +473,7 @@ public sealed class StripeWebhookService(
         return $"Verified Stripe checkout session for {source ?? "unknown source"} tier {tier ?? "unknown tier"}.";
     }
 
-    private static bool HasValidSignature(string signatureHeader, string payload, string webhookSecret)
+    private SignatureValidationResult ValidateSignature(string signatureHeader, string payload, string webhookSecret)
     {
         var pieces = signatureHeader
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -196,15 +484,27 @@ public sealed class StripeWebhookService(
 
         if (!pieces.TryGetValue("t", out var timestamps) ||
             !pieces.TryGetValue("v1", out var signatures) ||
-            timestamps.Length == 0)
+            timestamps.Length == 0 ||
+            !long.TryParse(timestamps[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out long timestamp))
         {
-            return false;
+            return SignatureValidationResult.InvalidSignature;
         }
 
         var signedPayload = $"{timestamps[0]}.{payload}";
         using var hasher = new HMACSHA256(Encoding.UTF8.GetBytes(webhookSecret));
         var expected = Convert.ToHexString(hasher.ComputeHash(Encoding.UTF8.GetBytes(signedPayload))).ToLowerInvariant();
-        return signatures.Any(signature => FixedTimeEquals(signature, expected));
+        if (!signatures.Any(signature => FixedTimeEquals(signature, expected)))
+        {
+            return SignatureValidationResult.InvalidSignature;
+        }
+
+        long nowUnix = timeProvider.GetUtcNow().ToUnixTimeSeconds();
+        if (Math.Abs(nowUnix - timestamp) > MaxSignatureAgeSeconds)
+        {
+            return SignatureValidationResult.TimestampOutsideWindow;
+        }
+
+        return SignatureValidationResult.Valid;
     }
 
     private static bool FixedTimeEquals(string actual, string expected)
@@ -213,6 +513,25 @@ public sealed class StripeWebhookService(
         var expectedBytes = Encoding.UTF8.GetBytes(expected);
         return actualBytes.Length == expectedBytes.Length &&
             CryptographicOperations.FixedTimeEquals(actualBytes, expectedBytes);
+    }
+
+    private static string? ReadString(JsonElement obj, string propertyName) =>
+        obj.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
+
+    private static long? ReadInt64(JsonElement obj, string propertyName) =>
+        obj.TryGetProperty(propertyName, out var prop) &&
+        prop.ValueKind == JsonValueKind.Number &&
+        prop.TryGetInt64(out long value)
+            ? value
+            : null;
+
+    private enum SignatureValidationResult
+    {
+        Valid,
+        InvalidSignature,
+        TimestampOutsideWindow
     }
 }
 
@@ -258,22 +577,6 @@ internal enum StripeWebhookProjectStatus
     Invalid
 }
 
-public sealed class StripeWebhookEvent
-{
-    public string Id { get; set; } = string.Empty;
-
-    public string Type { get; set; } = string.Empty;
-
-    public long Created { get; set; }
-
-    public StripeWebhookData Data { get; set; } = new();
-}
-
-public sealed class StripeWebhookData
-{
-    public StripeCheckoutSession Object { get; set; } = new();
-}
-
 public sealed class StripeCheckoutSession
 {
     public string Id { get; set; } = string.Empty;
@@ -287,6 +590,9 @@ public sealed class StripeCheckoutSession
 
     [JsonPropertyName("payment_status")]
     public string PaymentStatus { get; set; } = string.Empty;
+
+    [JsonPropertyName("payment_intent")]
+    public string? PaymentIntent { get; set; }
 
     public Dictionary<string, string> Metadata { get; set; } = [];
 }

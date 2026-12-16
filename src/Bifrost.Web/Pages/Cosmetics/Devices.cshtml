@@ -1,0 +1,160 @@
+@page
+@model Bifrost.Web.Pages.Cosmetics.DevicesModel
+@{
+    ViewData["Title"] = "Cosmetic game devices";
+}
+
+<section class="panel">
+    <div class="panel-header">
+        <div>
+            <span class="eyebrow">RustToDust device bindings</span>
+            <h1>Game devices</h1>
+            <p class="panel-intro">
+                Manage Ed25519 game client keys bound to your Bifrost account, or manually bind a device public key to mint a signed entitlement token for <code>user://cosmetic_auth.json</code>.
+            </p>
+        </div>
+        <div class="panel-actions">
+            <a class="button secondary" asp-page="/Cosmetics/Index">Cosmetics shop</a>
+            <a class="button ghost" asp-page="/Cosmetics/Claim">Approve device code</a>
+        </div>
+    </div>
+
+    @if (Model.IsSuspended)
+    {
+        <div class="callout warning" role="alert">
+            Your account is currently suspended. New device bindings are disabled, though you may still revoke existing bindings.
+        </div>
+    }
+
+    @if (!string.IsNullOrEmpty(Model.Notice))
+    {
+        <div class="callout success" role="status">@Model.Notice</div>
+    }
+
+    @if (!string.IsNullOrEmpty(Model.ErrorMessage))
+    {
+        <div class="callout warning" role="alert">@Model.ErrorMessage</div>
+    }
+
+    @if (!string.IsNullOrEmpty(Model.InlineError))
+    {
+        <div class="callout warning" role="alert">@Model.InlineError</div>
+    }
+
+    @if (!string.IsNullOrEmpty(Model.MintedTokenBase64))
+    {
+        <div class="callout success" role="status">
+            <strong>Device bound &amp; entitlement token minted (shown once)</strong>
+            <p class="muted" style="margin: 0.45rem 0;">
+                Copy this signed token into <code>user://cosmetic_auth.json</code>. It is not stored in cookies and will not be shown again on reload.
+                @if (Model.MintedExpiresAtUnix is { } exp)
+                {
+                    <span>Expires @DateTimeOffset.FromUnixTimeSeconds(exp).ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) UTC.</span>
+                }
+            </p>
+            <div class="field">
+                <label for="minted-token-base64">Signed token (Base64)</label>
+                <textarea id="minted-token-base64" readonly rows="4">@Model.MintedTokenBase64</textarea>
+            </div>
+        </div>
+    }
+</section>
+
+<section class="panel" style="margin-top: 1.5rem;">
+    <span class="eyebrow">Bound devices</span>
+    <h2>Active &amp; revoked bindings</h2>
+
+    @if (Model.Bindings.Count == 0)
+    {
+        <div class="empty-state">No game devices bound to this account yet.</div>
+    }
+    else
+    {
+        <div class="table-shell">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Label</th>
+                        <th>Key fingerprint</th>
+                        <th>Status</th>
+                        <th>Bound (UTC)</th>
+                        <th>Last refresh (UTC)</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var binding in Model.Bindings)
+                    {
+                        bool isActive = binding.RevokedAtUtc is null;
+                        <tr>
+                            <td><strong>@binding.Label</strong></td>
+                            <td>
+                                <code>@Model.Fingerprint(binding.DevicePublicKeyBase64)</code>
+                                <div class="table-meta"><code>@binding.DevicePublicKeyBase64</code></div>
+                            </td>
+                            <td>
+                                @if (isActive)
+                                {
+                                    <span class="pill success">Active</span>
+                                }
+                                else
+                                {
+                                    <span class="pill danger">Revoked</span>
+                                    <div class="table-meta">@binding.RevokedAtUtc!.Value.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)</div>
+                                }
+                            </td>
+                            <td>@binding.CreatedAtUtc.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)</td>
+                            <td>@binding.LastRefreshedAtUtc.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)</td>
+                            <td>
+                                @if (isActive)
+                                {
+                                    <form method="post" asp-page-handler="Revoke">
+                                        <input type="hidden" name="bindingId" value="@binding.Id" />
+                                        <button class="button danger" type="submit">Revoke</button>
+                                    </form>
+                                }
+                                else
+                                {
+                                    <span class="muted">&mdash;</span>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>
+
+<section class="panel" style="margin-top: 1.5rem;">
+    <span class="eyebrow">Manual day-1 bind</span>
+    <h2>Bind a device public key directly</h2>
+    <p class="panel-intro">
+        Paste a base64-encoded 32-byte raw Ed25519 device public key to bind it immediately and mint a signed entitlement token.
+    </p>
+
+    @if (!Model.IsIssuerConfigured)
+    {
+        <div class="callout">Cosmetic token issuer keys are not configured on this server.</div>
+    }
+    else if (Model.IsSuspended)
+    {
+        <div class="callout warning">Manual binding is unavailable while your account is suspended.</div>
+    }
+    else
+    {
+        <form method="post" asp-page-handler="BindManual" class="stack-form" style="max-width: 640px;">
+            <div class="field">
+                <label asp-for="DevicePublicKeyBase64">Device Ed25519 public key (Base64, 32 raw bytes)</label>
+                <input asp-for="DevicePublicKeyBase64" autocomplete="off" placeholder="Base64 32-byte public key" />
+            </div>
+            <div class="field">
+                <label asp-for="Label">Device label (optional)</label>
+                <input asp-for="Label" maxlength="80" placeholder="Steam Deck, Desktop Linux, etc." />
+            </div>
+            <div class="panel-actions">
+                <button class="button" type="submit">Bind device &amp; mint token</button>
+            </div>
+        </form>
+    }
+</section>
