@@ -1103,7 +1103,7 @@ public sealed partial class Cut28cStripeUiAndUserEstateTests
         return (claimId, userCode);
     }
 
-    private static async Task<CosmeticTokenTestCodec.DecodedCosmeticToken> RefreshAndVerifyTokenAsync(
+    private static async Task<DecodedCosmeticEntitlementToken> RefreshAndVerifyTokenAsync(
         HttpClient anonClient,
         byte[] deviceSeed,
         byte[] devicePub,
