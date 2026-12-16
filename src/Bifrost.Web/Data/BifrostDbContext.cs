@@ -83,6 +83,18 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
 
     public DbSet<ConceptAppraisal> ConceptAppraisals => Set<ConceptAppraisal>();
 
+    public DbSet<CultCoinWallet> CultCoinWallets => Set<CultCoinWallet>();
+
+    public DbSet<CultCoinLedgerEntry> CultCoinLedgerEntries => Set<CultCoinLedgerEntry>();
+
+    public DbSet<CosmeticUnlock> CosmeticUnlocks => Set<CosmeticUnlock>();
+
+    public DbSet<ExternalPaymentReceipt> ExternalPaymentReceipts => Set<ExternalPaymentReceipt>();
+
+    public DbSet<CosmeticDeviceBinding> CosmeticDeviceBindings => Set<CosmeticDeviceBinding>();
+
+    public DbSet<CosmeticDeviceClaim> CosmeticDeviceClaims => Set<CosmeticDeviceClaim>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<UserAccount>(entity =>
@@ -645,6 +657,92 @@ public sealed class BifrostDbContext(DbContextOptions<BifrostDbContext> options)
             entity.HasOne<UserAccount>()
                 .WithMany()
                 .HasForeignKey(x => x.UserAccountId)
+                .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        modelBuilder.Entity<CultCoinWallet>(entity =>
+        {
+            entity.ToTable("CultCoinWallets", t =>
+                t.HasCheckConstraint("CK_CultCoinWallets_BalanceCoins_NonNegative", "\"BalanceCoins\" >= 0"));
+            entity.HasKey(x => x.UserAccountId);
+            entity.Property(x => x.Version).IsConcurrencyToken();
+            entity.HasOne<UserAccount>()
+                .WithOne()
+                .HasForeignKey<CultCoinWallet>(x => x.UserAccountId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CultCoinLedgerEntry>(entity =>
+        {
+            entity.ToTable("CultCoinLedgerEntries", t =>
+                t.HasCheckConstraint("CK_CultCoinLedgerEntries_DeltaCoins_NonZero", "\"DeltaCoins\" != 0"));
+            entity.Property(x => x.AccountKey).HasMaxLength(64);
+            entity.Property(x => x.EntryKind).HasConversion<string>().HasMaxLength(40);
+            entity.Property(x => x.ReferenceType).HasMaxLength(40);
+            entity.Property(x => x.ReferenceId).HasMaxLength(128);
+            entity.Property(x => x.Note).HasMaxLength(240);
+            entity.HasIndex(x => new { x.TransactionId, x.Sequence }).IsUnique();
+            entity.HasIndex(x => new { x.AccountKey, x.OccurredAtUtc });
+            entity.HasOne<UserAccount>()
+                .WithMany()
+                .HasForeignKey(x => x.UserAccountId)
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<ExternalPaymentReceipt>(entity =>
+        {
+            entity.Property(x => x.Provider).HasMaxLength(32);
+            entity.Property(x => x.ExternalPaymentId).HasMaxLength(128);
+            entity.Property(x => x.SourceCurrency).HasMaxLength(8);
+            entity.Property(x => x.CheckoutSessionId).HasMaxLength(128);
+            entity.Property(x => x.DisputeId).HasMaxLength(128);
+            entity.Property(x => x.DisputeStatus).HasMaxLength(40);
+            entity.HasIndex(x => new { x.Provider, x.ExternalPaymentId }).IsUnique();
+            entity.HasOne<UserAccount>()
+                .WithMany()
+                .HasForeignKey(x => x.UserAccountId)
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<CosmeticUnlock>(entity =>
+        {
+            entity.Property(x => x.RevocationReason).HasMaxLength(64);
+            entity.HasIndex(x => new { x.UserAccountId, x.SkuShortId })
+                .IsUnique()
+                .HasDatabaseName("UX_CosmeticUnlocks_UserAccountId_SkuShortId_Live")
+                .HasFilter("\"RevokedAtUtc\" IS NULL");
+            entity.HasOne<UserAccount>()
+                .WithMany()
+                .HasForeignKey(x => x.UserAccountId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne<ExternalPaymentReceipt>()
+                .WithMany()
+                .HasForeignKey(x => x.RevokedByReceiptId)
+                .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        modelBuilder.Entity<CosmeticDeviceBinding>(entity =>
+        {
+            entity.Property(x => x.DevicePublicKeyBase64).HasMaxLength(64);
+            entity.Property(x => x.Label).HasMaxLength(80);
+            entity.HasIndex(x => x.DevicePublicKeyBase64)
+                .IsUnique()
+                .HasDatabaseName("UX_CosmeticDeviceBindings_DevicePublicKey_Live")
+                .HasFilter("\"RevokedAtUtc\" IS NULL");
+            entity.HasOne<UserAccount>()
+                .WithMany()
+                .HasForeignKey(x => x.UserAccountId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CosmeticDeviceClaim>(entity =>
+        {
+            entity.Property(x => x.UserCode).HasMaxLength(32);
+            entity.Property(x => x.DevicePublicKeyBase64).HasMaxLength(64);
+            entity.HasIndex(x => x.UserCode).IsUnique();
+            entity.HasOne<UserAccount>()
+                .WithMany()
+                .HasForeignKey(x => x.ApprovedByUserAccountId)
                 .OnDelete(DeleteBehavior.SetNull);
         });
     }

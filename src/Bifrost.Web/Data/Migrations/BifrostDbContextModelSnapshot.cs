@@ -931,6 +931,284 @@ namespace Bifrost.Web.Data.Migrations
                     b.ToTable("ChatRoomGrants");
                 });
 
+            modelBuilder.Entity("Bifrost.Web.Domain.CosmeticDeviceBinding", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DevicePublicKeyBase64")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("Label")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
+                    b.Property<DateTimeOffset>("LastRefreshedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("RevokedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserAccountId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DevicePublicKeyBase64")
+                        .IsUnique()
+                        .HasDatabaseName("UX_CosmeticDeviceBindings_DevicePublicKey_Live")
+                        .HasFilter("\"RevokedAtUtc\" IS NULL");
+
+                    b.HasIndex("UserAccountId");
+
+                    b.ToTable("CosmeticDeviceBindings");
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.CosmeticDeviceClaim", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("ApprovedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ApprovedByUserAccountId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("ConsumedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("DeniedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DevicePublicKeyBase64")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset>("ExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("UserCode")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ApprovedByUserAccountId");
+
+                    b.HasIndex("UserCode")
+                        .IsUnique();
+
+                    b.ToTable("CosmeticDeviceClaims");
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.CosmeticUnlock", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("PaidCoins")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("PurchaseSequence")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid>("PurchaseTransactionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("RevocationReason")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid?>("RevocationTransactionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("RevokedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("RevokedByReceiptId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("SkuShortId")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset>("UnlockedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserAccountId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RevokedByReceiptId");
+
+                    b.HasIndex("UserAccountId", "SkuShortId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_CosmeticUnlocks_UserAccountId_SkuShortId_Live")
+                        .HasFilter("\"RevokedAtUtc\" IS NULL");
+
+                    b.ToTable("CosmeticUnlocks");
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.CultCoinLedgerEntry", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AccountKey")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<long>("DeltaCoins")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("EntryKind")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)");
+
+                    b.Property<string>("Note")
+                        .IsRequired()
+                        .HasMaxLength(240)
+                        .HasColumnType("character varying(240)");
+
+                    b.Property<DateTimeOffset>("OccurredAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ReferenceId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("ReferenceType")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)");
+
+                    b.Property<int>("Sequence")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("TransactionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("UserAccountId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserAccountId");
+
+                    b.HasIndex("AccountKey", "OccurredAtUtc");
+
+                    b.HasIndex("TransactionId", "Sequence")
+                        .IsUnique();
+
+                    b.ToTable("CultCoinLedgerEntries", t =>
+                        {
+                            t.HasCheckConstraint("CK_CultCoinLedgerEntries_DeltaCoins_NonZero", "\"DeltaCoins\" != 0");
+                        });
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.CultCoinWallet", b =>
+                {
+                    b.Property<Guid>("UserAccountId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("BalanceCoins")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTimeOffset>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer");
+
+                    b.HasKey("UserAccountId");
+
+                    b.ToTable("CultCoinWallets", t =>
+                        {
+                            t.HasCheckConstraint("CK_CultCoinWallets_BalanceCoins_NonNegative", "\"BalanceCoins\" >= 0");
+                        });
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.ExternalPaymentReceipt", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("CheckoutSessionId")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("DisputeId")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("DisputeStatus")
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)");
+
+                    b.Property<string>("ExternalPaymentId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<long>("GrossCoins")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<long>("RefundedCoins")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTimeOffset>("SettledAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<long>("SourceAmountMinor")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("SourceCurrency")
+                        .IsRequired()
+                        .HasMaxLength(8)
+                        .HasColumnType("character varying(8)");
+
+                    b.Property<DateTimeOffset>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserAccountId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserAccountId");
+
+                    b.HasIndex("Provider", "ExternalPaymentId")
+                        .IsUnique();
+
+                    b.ToTable("ExternalPaymentReceipts");
+                });
+
             modelBuilder.Entity("Bifrost.Web.Domain.Motion", b =>
                 {
                     b.Property<Guid>("Id")
@@ -2350,6 +2628,63 @@ namespace Bifrost.Web.Data.Migrations
                         .WithMany()
                         .HasForeignKey("UserAccountId")
                         .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.CosmeticDeviceBinding", b =>
+                {
+                    b.HasOne("Bifrost.Web.Domain.UserAccount", null)
+                        .WithMany()
+                        .HasForeignKey("UserAccountId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.CosmeticDeviceClaim", b =>
+                {
+                    b.HasOne("Bifrost.Web.Domain.UserAccount", null)
+                        .WithMany()
+                        .HasForeignKey("ApprovedByUserAccountId")
+                        .OnDelete(DeleteBehavior.SetNull);
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.CosmeticUnlock", b =>
+                {
+                    b.HasOne("Bifrost.Web.Domain.ExternalPaymentReceipt", null)
+                        .WithMany()
+                        .HasForeignKey("RevokedByReceiptId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("Bifrost.Web.Domain.UserAccount", null)
+                        .WithMany()
+                        .HasForeignKey("UserAccountId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.CultCoinLedgerEntry", b =>
+                {
+                    b.HasOne("Bifrost.Web.Domain.UserAccount", null)
+                        .WithMany()
+                        .HasForeignKey("UserAccountId")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.CultCoinWallet", b =>
+                {
+                    b.HasOne("Bifrost.Web.Domain.UserAccount", null)
+                        .WithOne()
+                        .HasForeignKey("Bifrost.Web.Domain.CultCoinWallet", "UserAccountId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Bifrost.Web.Domain.ExternalPaymentReceipt", b =>
+                {
+                    b.HasOne("Bifrost.Web.Domain.UserAccount", null)
+                        .WithMany()
+                        .HasForeignKey("UserAccountId")
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });
 

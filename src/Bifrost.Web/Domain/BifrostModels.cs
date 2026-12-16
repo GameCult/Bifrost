@@ -22,7 +22,8 @@ public enum MemberRole
 public enum TierSnapshotKind
 {
     Patron,
-    Contributor
+    Contributor,
+    User
 }
 
 public enum ProjectStatus
@@ -364,7 +365,9 @@ public sealed class Membership
     public decimal EffectiveVotingWeight =>
         Status != MembershipStatus.Active
             ? 0m
-            : Math.Max(1m, TierSnapshots.Where(x => x.IsCurrent).Sum(x => x.Weight));
+            : Math.Max(1m, TierSnapshots
+                .Where(x => x.IsCurrent && x.Kind is TierSnapshotKind.Patron or TierSnapshotKind.Contributor)
+                .Sum(x => x.Weight));
 }
 
 public sealed class RoleAssignment
